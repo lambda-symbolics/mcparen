@@ -6,7 +6,7 @@
   "The newest legacy MCP protocol version requested at initialization.")
 
 (defparameter *mcp-supported-protocol-versions*
-  '("2026-07-28" "2025-11-25" "2025-06-18")
+  '("2026-07-28" "2025-11-25" "2025-06-18" "2025-03-26" "2024-11-05" "2024-10-07")
   "The MCP protocol versions this client implements, newest first.")
 
 (defparameter *mcp-task-protocol-versions*
@@ -364,6 +364,10 @@ interprets it for protocol revisions that define task-augmented requests.")
                             (mcp-http-transport-pending-session-identifier
                              transport)
                             nil)
+                   (mcp-http-transport-legacy-post-url transport)
+                   (project ':legacy-post-url
+                            (mcp-http-transport-legacy-post-url transport)
+                            nil)
                    (mcp-http-transport-listener-failure transport)
                    (project ':listener-failure
                             (mcp-http-transport-listener-failure transport)
@@ -374,11 +378,11 @@ interprets it for protocol revisions that define task-augmented requests.")
 (defun mcp-client-project-retained-state (client projector)
   "Replace selected current CLIENT values with PROJECTOR's results.
 
-PROJECTOR receives a field keyword and its current value, including absent
-values. The client fields are :INSTRUCTIONS, :SERVER-CAPABILITIES and
-:SERVER-INFO. The transport fields are :STDERR-TEXT for stdio and
-:SESSION-IDENTIFIER, :PENDING-SESSION-IDENTIFIER and :LISTENER-FAILURE
-for Streamable HTTP. Return the current value to leave a field untouched.
+PROJECTOR receives a field keyword and the current value, including NIL if
+absent. The client fields are :INSTRUCTIONS, :SERVER-CAPABILITIES and
+:SERVER-INFO. The transport fields are :STDERR-TEXT for stdio, and
+:SESSION-IDENTIFIER, :PENDING-SESSION-IDENTIFIER, :LEGACY-POST-URL and
+:LISTENER-FAILURE for HTTP. Return the current value to leave a field untouched.
 
 Callbacks run under the relevant state locks. They must not reenter the
 client or transport and must return a value suitable for the field.

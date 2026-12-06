@@ -40,6 +40,7 @@
     (test-assert (null (mcp-http-transport-session-identifier http)))
     (test-assert (null (mcp-http-transport-pending-session-identifier http)))
     (test-assert (null (mcp-http-transport-listener-failure http)))))
+
 (define-test client-initializes-with-supported-protocol
   (let* ((transport
            (make-test-scripted-transport #'test-default-handler))
@@ -198,7 +199,7 @@
               (test-rpc-result
                request
                (json-object
-                "protocolVersion" "2025-03-26"
+                "protocolVersion" "2099-01-01"
                 "capabilities" (json-object)
                 "serverInfo"
                 (json-object
@@ -2263,8 +2264,9 @@
 
 (define-test http-supports-json-notification-session-and-close
   (let ((saw-initialized-p nil)
-        (saw-ping-p        nil)
-        (saw-delete-p      nil))
+        (ping-count        0)
+        (saw-delete-p      nil)
+        (release-body      (sb-thread:make-semaphore)))
     (labels ((handler (server request)
                "Serve a stateful JSON MCP session."
                (declare (ignore server))
@@ -2317,14 +2319,19 @@
                        (setf saw-initialized-p t)
                        (values 202 nil ""))
                       ((string= method "ping")
-                       (setf saw-ping-p t)
-                       (values
-                        200
-                        (list
-                         (cons "Content-Type"
-                               "application/json"))
-                        (test-json-response-body
-                         message (json-object))))
+                       (incf ping-count)
+                       (let* ((body       (test-json-response-body message (json-object "label" "café")))
+                              (size       (length (babel:string-to-octets body :encoding ':utf-8)))
+                              (complete-p (= ping-count 1)))
+                         (values 200
+                                 (list (cons "Content-Type" "application/json")
+                                       (cons "Content-Length" (write-to-string (if complete-p size (1+ size)))))
+                                 (make-test-http-streaming-body
+                                  (lambda (stream)
+                                    (write-string body stream)
+                                    (finish-output stream)
+                                    (when complete-p
+                                      (sb-thread:wait-on-semaphore release-body)))))))
                       (t
                        (error "Unexpected JSON HTTP method ~S."
                               method))))))))
@@ -2335,103 +2342,180 @@
                (client
                  (make-mcp-client
                   transport
-                  :startup-timeout 3)))
-          (mcp-client-connect client)
-          (test-assert (mcp-client-ping client))
-          (mcp-client-close client)
-          (test-assert saw-initialized-p)
-          (test-assert saw-ping-p)
-          (test-assert saw-delete-p)
-          (test-equal
-           5
-           (length (test-http-server-requests server))))))))
-
-(define-test http-uses-negotiated-protocol-in-subsequent-headers
-  (let ((saw-initialized-p nil)
-        (saw-ping-p        nil))
-    (labels ((handler (server request)
-               "Select MCP 2025-06-18 and inspect later request headers."
-               (declare (ignore server))
-               (cond
-                 ((string= (test-http-request-method request) "DELETE")
-                  (values 202 nil ""))
-                 ((test-http-idle-get-p request)
-                  (test-equal
-                   "2025-06-18"
-                   (test-http--header
-                    request "mcp-protocol-version")
-                   :test #'string=)
-                  (values 405 nil ""))
-                 (t
-                  (let* ((message
-                           (json-decode
-                            (test-http-request-body request)))
-                         (method (json-get message "method")))
-                    (cond
-                      ((string= method "initialize")
-                       (test-assert
-                        (null
-                         (test-http--header
-                          request "mcp-protocol-version")))
-                       (test-equal
-                        "2025-11-25"
-                        (json-get
-                         (json-get message "params")
-                         "protocolVersion")
-                        :test #'string=)
-                       (let ((result (test-initialize-result)))
-                         (setf (gethash "protocolVersion" result)
-                               "2025-06-18")
-                         (values
-                          200
-                          (list
-                           (cons "Content-Type" "application/json")
-                           (cons "Mcp-Session-Id"
-                                 "session-older-protocol"))
-                          (test-json-response-body message result))))
-                      ((string= method "notifications/initialized")
-                       (test-equal
-                        "2025-06-18"
-                        (test-http--header
-                         request "mcp-protocol-version")
-                        :test #'string=)
-                       (setf saw-initialized-p t)
-                       (values 202 nil ""))
-                      ((string= method "ping")
-                       (test-equal
-                        "2025-06-18"
-                        (test-http--header
-                         request "mcp-protocol-version")
-                        :test #'string=)
-                       (setf saw-ping-p t)
-                       (values
-                        200
-                        (list
-                         (cons "Content-Type" "application/json"))
-                        (test-json-response-body
-                         message (json-object))))
-                      (t
-                       (error "Unexpected fallback HTTP method ~S."
-                              method))))))))
-      (with-test-http-server (server #'handler)
-        (let* ((transport
-                 (make-mcp-streamable-http-transport
-                  (test-http-server-url server)))
-               (client
-                 (make-mcp-client
-                  transport
-                  :startup-timeout 3)))
+                  :startup-timeout 3 :tool-timeout 3)))
           (unwind-protect
                (progn
                  (mcp-client-connect client)
-                 (test-equal
-                  "2025-06-18"
-                  (mcp-http-transport-protocol-version transport)
-                  :test #'string=)
                  (test-assert (mcp-client-ping client))
-                 (test-assert saw-initialized-p)
-                 (test-assert saw-ping-p))
-            (mcp-client-close client)))))))
+                 (test-signals mcp-protocol-error (mcp-client-ping client)))
+            (sb-thread:signal-semaphore release-body)
+            (mcp-client-close client))
+          (test-assert saw-initialized-p)
+          (test-equal 2 ping-count)
+          (test-assert saw-delete-p))))))
+
+(define-test http-uses-negotiated-protocol-in-subsequent-headers
+  (dolist (version '("2025-06-18" "2025-03-26"))
+    (let ((expected-header (and (equal version "2025-06-18") version)))
+      (labels ((check-version (request)
+                 "Check the negotiated protocol header on REQUEST."
+                 (test-equal expected-header (test-http--header request "mcp-protocol-version")))
+
+               (handler (server request)
+                 "Select VERSION and check the header on subsequent requests."
+                 (declare (ignore server))
+                 (cond
+                   ((equal (test-http-request-method request) "DELETE")
+                    (check-version request)
+                    (values 202 nil ""))
+                   ((test-http-idle-get-p request)
+                    (check-version request)
+                    (values 405 nil ""))
+                   (t
+                    (let* ((message (json-decode (test-http-request-body request)))
+                           (method  (json-get message "method"))
+                           (headers (list (cons "Content-Type" "application/json"))))
+                      (cond
+                        ((equal method "initialize")
+                         (test-equal nil (test-http--header request "mcp-protocol-version"))
+                         (test-equal "2025-11-25" (json-get (json-get message "params") "protocolVersion"))
+                         (let ((result (test-initialize-result)))
+                           (setf (gethash "protocolVersion" result) version)
+                           (values 200 (acons "Mcp-Session-Id" "older-session" headers)
+                                   (test-json-response-body message result))))
+                        ((equal method "notifications/initialized")
+                         (check-version request)
+                         (values 202 nil ""))
+                        ((equal method "ping")
+                         (check-version request)
+                         (values 200 headers (test-json-response-body message (json-object))))
+                        (t
+                         (error "Unexpected HTTP method ~S." method))))))))
+        (with-test-http-server (server #'handler)
+          (let ((client (make-mcp-client (make-mcp-streamable-http-transport (test-http-server-url server))
+                                         :startup-timeout 3)))
+            (unwind-protect
+                 (progn
+                   (mcp-client-connect client)
+                   (test-equal version (mcp-client-protocol-version client))
+                   (test-assert (mcp-client-ping client)))
+              (mcp-client-close client))))))))
+
+(define-test http-falls-back-to-legacy-sse-endpoint
+  (dolist (version '("2024-11-05" "2024-10-07" nil))
+    (let ((release-stream   (sb-thread:make-semaphore))
+          (response-ready   (sb-thread:make-semaphore))
+          (responses        nil)
+          (lock             (make-lock "HTTP+SSE fixture"))
+          (target           "/messages?session=fixture")
+          (saw-notification (sb-thread:make-semaphore))
+          (scope            (make-symbol "HTTP exchange scope"))
+          (reader-scope     nil))
+      (labels ((enqueue (message)
+                 "Queue a message on the HTTP+SSE stream."
+                 (with-lock-held (lock)
+                   (setf responses (nconc responses (list message))))
+                 (sb-thread:signal-semaphore response-ready))
+
+               (reply (message result)
+                 "Queue a response on the HTTP+SSE stream."
+                 (enqueue (test-rpc-result message result)))
+
+               (project (kind value)
+                 "Check the GET scope and project the initialize instructions."
+                 (test-assert (boundp scope))
+                 (if (eq kind ':endpoint)
+                     (setf reader-scope (symbol-value scope))
+                     (test-equal reader-scope (symbol-value scope)))
+                 (when (eq kind ':initialize-response)
+                   (test-equal "server echo" (json-get (json-get value "result") "instructions"))
+                   (setf (gethash "instructions" (json-get value "result")) "projected"))
+                 value)
+
+               (receive (method params)
+                 "Check the callback scope and report the server notification."
+                 (declare (ignore params))
+                 (test-equal "notifications/tools/list_changed" method)
+                 (test-assert (and (boundp scope) (not (eq reader-scope (symbol-value scope)))))
+                 (sb-thread:signal-semaphore saw-notification))
+
+               (write-events (stream)
+                 "Send the endpoint and any responses queued for STREAM."
+                 (let ((endpoint (if version target "http://user@127.0.0.1/messages")))
+                   (format stream "event: endpoint~%data: ~A~%~%" endpoint)
+                   (finish-output stream))
+                 (loop
+                   (sb-thread:wait-on-semaphore response-ready)
+                   (when (sb-thread:try-semaphore release-stream)
+                     (return))
+                   (let ((response (with-lock-held (lock) (pop responses))))
+                     (when response
+                       (write-string (test-sse-body response) stream)
+                       (finish-output stream)))))
+
+               (handle (server request)
+                 "Serve discovery and initialization on the two HTTP+SSE endpoints."
+                 (declare (ignore server))
+                 (let ((path (test-http-request-target request))
+                       (verb (test-http-request-method request)))
+                   (cond
+                     ((and (equal verb "GET") (equal path "/mcp"))
+                      (values 200 (list (cons "Content-Type" "text/event-stream"))
+                              (make-test-http-streaming-body #'write-events)))
+                     ((equal verb "POST")
+                      (let* ((message (json-decode (test-http-request-body request)))
+                             (method  (json-get message "method")))
+                        (cond
+                          ((and (equal path "/mcp") (equal method "server/discover"))
+                           (values 400 nil ""))
+                          ((and (equal path "/mcp") (equal method "initialize"))
+                           (values 405 nil ""))
+                          ((and version (equal path target))
+                           (test-equal nil (test-http--header request "mcp-protocol-version"))
+                           (test-equal nil (test-http--header request "mcp-session-id"))
+                           (cond
+                             ((equal method "initialize")
+                              (test-equal "2024-11-05" (json-get (json-get message "params") "protocolVersion"))
+                              (let ((result (test-initialize-result)))
+                                (setf (gethash "protocolVersion" result) version
+                                      (gethash "instructions" result) "server echo")
+                                (reply message result)))
+                             ((equal method "notifications/initialized")
+                              (enqueue (json-object "jsonrpc" "2.0" "method" "notifications/tools/list_changed")))
+                             ((equal method "ping")
+                              (reply message (json-object)))
+                             (t
+                              (error "Unexpected HTTP+SSE method ~S." method)))
+                           (values 202 nil ""))
+                          (t
+                           (error "Unexpected HTTP+SSE POST.")))))
+                     (t
+                      (error "Unexpected HTTP+SSE request."))))))
+        (with-test-http-server (server #'handle)
+          (let* ((transport (make-mcp-streamable-http-transport
+                             (test-http-server-url server)
+                             :exchange-scope-function
+                             (lambda (function)
+                               (progv (list scope) (list (gensym))
+                                 (funcall function)))
+                             :legacy-ingress-projector #'project
+                             :notification-handler     #'receive))
+                 (client    (make-mcp-client transport :protocol-mode ':auto :startup-timeout 3)))
+            (unwind-protect
+                 (if version
+                     (progn
+                       (mcp-client-connect client)
+                       (test-equal version (mcp-client-protocol-version client))
+                       (test-equal "projected" (mcp-client-instructions client))
+                       (test-assert (sb-thread:wait-on-semaphore saw-notification :timeout 3))
+                       (test-assert (mcp-client-ping client))
+                       (mcp-client-clear-retained-state client)
+                       (test-signals mcp-transport-error (mcp-client-ping client)))
+                     (test-signals mcp-protocol-error (mcp-client-connect client)))
+              (mcp-client-close client)
+              (sb-thread:signal-semaphore release-stream)
+              (sb-thread:signal-semaphore response-ready))
+            (test-equal (if version 6 3) (length (test-http-server-requests server)))))))))
 
 (define-test http-stages-session-until-initialize-result-is-committed
   (let ((delete-count 0))

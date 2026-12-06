@@ -1,9 +1,7 @@
 #+title: Mcparen
 
 Mcparen is a small Common Lisp client for the Model Context Protocol over
-standard I/O and Streamable HTTP. It defaults to the MCP 2025-11-25 and
-2025-06-18 lifecycle. Use =:protocol-mode :auto= to probe for the MCP
-2026-07-28 stateless lifecycle and subscriptions before falling back.
+standard I/O, Streamable HTTP, and deprecated HTTP+SSE.
 
 The library handles:
 
@@ -105,16 +103,29 @@ arguments, structured results, resources, and prompts.
 
 * Lifecycle
 
-By default, =mcp-client-connect= negotiates MCP 2025-11-25 or 2025-06-18
-with =initialize= followed by =notifications/initialized=. Pass
-=:protocol-mode :auto= to =make-mcp-client= to probe for 2026-07-28 with
-=server/discover=. Modern requests carry client metadata on each request.
-Modern HTTP uses POST without session IDs or a standalone GET listener.
-On a legacy probe response, the client uses the 2025 handshake.
-A recognized modern error is reported instead of trying =initialize=;
-2026-07-28 is the only modern revision supported. This mode covers the
-stateless lifecycle, ordinary complete results and subscriptions. It does not
-implement MRTR (input-required continuations) or modern extensions.
+Mcparen negotiates six MCP revisions. By default, =mcp-client-connect= requests
+2025-11-25 and accepts the following revisions through =initialize= followed by
+=notifications/initialized=:
+
+- 2025-11-25
+- 2025-06-18
+- 2025-03-26
+- 2024-11-05
+- 2024-10-07 (historical)
+
+Over HTTP, Mcparen tries Streamable HTTP first. If the server does not support
+Streamable HTTP, Mcparen can fall back to deprecated HTTP+SSE for the two 2024
+revisions. Requests are sent to the same-origin POST URL advertised on the SSE
+stream. Replies arrive on that stream.
+
+Pass =:protocol-mode :auto= to =make-mcp-client= to probe for the sixth revision,
+2026-07-28, with =server/discover=. A recognized modern error is reported
+without trying =initialize=. If the probe identifies an older server, the
+client uses the =initialize= handshake. Modern requests carry client metadata
+on each request. Modern HTTP uses POST without session IDs or a standalone GET
+listener. This mode supports the stateless lifecycle, complete results and
+subscriptions. MRTR (input-required continuations) and modern extensions are
+outside the scope of this mode.
 
 Public operations reconnect a deliberately closed client when it is used
 again. =mcp-client-close= terminates owned resources. =mcp-client-detach=

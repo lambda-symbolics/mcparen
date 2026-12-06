@@ -60,10 +60,10 @@
     "A function that synchronously calls a zero-argument thunk around each
 complete HTTP exchange, preserving its values and unwinding on failures.")
    (listener-failure-projector
-    :initarg  :listener-failure-projector
-    :initform #'identity
-    :reader   mcp-http--listener-failure-projector
-    :type     function
+    :initarg       :listener-failure-projector
+    :initform      #'identity
+    :reader        mcp-http--listener-failure-projector
+    :type          function
     :documentation "A function projecting a terminal listener condition before retention.")
    (connect-timeout
     :initarg       :connect-timeout
@@ -146,6 +146,36 @@ complete HTTP exchange, preserving its values and unwinding on failures.")
     :accessor      mcp-http-transport-listener-failure
     :type          t
     :documentation "The terminal protocol failure from the idle listener.")
+   (legacy-ingress-projector
+    :initarg       :legacy-ingress-projector
+    :initform      (lambda (kind value) (declare (ignore kind)) value)
+    :reader        mcp-http-transport-legacy-ingress-projector
+    :type          function
+    :documentation "The function used to project data received over HTTP+SSE.")
+   (legacy-sse-p
+    :initform      nil
+    :accessor      mcp-http-transport-legacy-sse-p
+    :documentation "True if the HTTP+SSE binding is in use.")
+   (legacy-post-url
+    :initform      nil
+    :accessor      mcp-http-transport-legacy-post-url
+    :documentation "The validated HTTP+SSE POST URL.")
+   (legacy-pending-requests
+    :initform      (make-hash-table :test #'equal)
+    :reader        mcp-http-transport-legacy-pending-requests
+    :documentation "The requests awaiting responses on the HTTP+SSE stream.")
+   (legacy-callback-thread
+    :initform      nil
+    :accessor      mcp-http-transport-legacy-callback-thread
+    :documentation "The thread that dispatches HTTP+SSE callbacks.")
+   (legacy-callback-condition
+    :initform      (make-condition-variable)
+    :reader        mcp-http-transport-legacy-callback-condition
+    :documentation "The condition used to wake the HTTP+SSE callback thread.")
+   (legacy-callbacks
+    :initform      nil
+    :accessor      mcp-http-transport-legacy-callbacks
+    :documentation "The ordered queue of server requests and notifications.")
    (open-p
     :initform      nil
     :accessor      mcp-http-transport-open-p
@@ -158,6 +188,7 @@ complete HTTP exchange, preserving its values and unwinding on failures.")
                  (:exchange-scope-function function)
                  (:listener-failure-projector function)
                  (:connect-timeout real)
+                 (:legacy-ingress-projector function)
                  (:request-handler t)
                  (:notification-handler t)
                  (:maximum-message-characters integer))
@@ -168,6 +199,7 @@ complete HTTP exchange, preserving its values and unwinding on failures.")
                 #'mcp-http--identity-exchange-scope)
               (listener-failure-projector #'identity)
               (connect-timeout *mcp-http-default-connect-timeout*)
+              (legacy-ingress-projector (lambda (kind value) (declare (ignore kind)) value))
               request-handler notification-handler
               (maximum-message-characters *mcp-maximum-message-characters*))
   "Create a Streamable HTTP transport for URL.
@@ -182,7 +214,13 @@ returned values. The default calls the thunk without adding a scope.
 LISTENER-FAILURE-PROJECTOR receives the terminal listener condition before
 it is retained. It runs without the HTTP state lock, may run outside the
 exchange scope, and must not acquire client lifecycle locks. The default
-retains the original condition. The projector must return a condition."
+retains the original condition. The projector must return a condition.
+
+LEGACY-INGRESS-PROJECTOR runs in the HTTP+SSE GET exchange scope. It receives
+:ENDPOINT and a validated POST URL, or :REQUEST, :NOTIFICATION, :RESPONSE or
+:INITIALIZE-RESPONSE and a JSON-RPC message. Return the URL unchanged to accept
+it. Return a valid message of the same kind or NIL to discard it. Keep response
+IDs unchanged."
   (unless (and (stringp url) (plusp (length url)))
     (error 'mcp-transport-error
            :message   "An MCP Streamable HTTP endpoint must be a non-empty URL."
@@ -203,6 +241,10 @@ retains the original condition. The projector must return a condition."
            :message   "The MCP HTTP listener failure projector must be a function."
            :transport nil
            :cause     nil))
+  (unless (functionp legacy-ingress-projector)
+    (error 'mcp-transport-error
+           :message   "The MCP HTTP+SSE ingress projector must be a function."
+           :transport nil))
   (unless (and (integerp maximum-message-characters)
                (plusp maximum-message-characters))
     (error 'mcp-transport-error
@@ -214,6 +256,7 @@ retains the original condition. The projector must return a condition."
                  :headers-function           headers-function
                  :exchange-scope-function    exchange-scope-function
                  :listener-failure-projector listener-failure-projector
+                 :legacy-ingress-projector   legacy-ingress-projector
                  :connect-timeout            connect-timeout
                  :request-handler            request-handler
                  :notification-handler       notification-handler
@@ -243,8 +286,14 @@ retains the original condition. The projector must return a condition."
 
 (defmethod mcp-transport-set-protocol-version
     ((transport mcp-streamable-http-transport) version)
-  "Add VERSION to subsequent Streamable HTTP requests."
+  "Record VERSION if it is compatible with the selected HTTP binding."
   (with-lock-held ((mcp-http-transport-state-lock transport))
+    (when (and version
+               (not (eq (not (null (member version '("2024-11-05" "2024-10-07") :test #'equal)))
+                        (mcp-http-transport-legacy-sse-p transport))))
+      (error 'mcp-protocol-error
+             :message (format nil "MCP protocol ~S does not match the selected HTTP binding." version)
+             :method  "initialize"))
     (setf (mcp-http-transport-protocol-version transport) version))
   transport)
 
@@ -424,7 +473,8 @@ retains the original condition. The projector must return a condition."
          (list
           (cons "Mcp-Session-Id"
                 (mcp-http-transport-session-identifier transport))))
-       (when (mcp-http-transport-protocol-version transport)
+       (when (member (mcp-http-transport-protocol-version transport)
+                     '("2025-06-18" "2025-11-25" "2026-07-28") :test #'equal)
          (list
           (cons "MCP-Protocol-Version"
                 (mcp-http-transport-protocol-version transport))))))))
@@ -520,46 +570,78 @@ retains the original condition. The projector must return a condition."
                      (mcp-message-too-large-error source limit))
                    (return (values line (null octet))))))))
 
-(-> mcp-http--read-utf8-body (stream integer string) string)
-(defun mcp-http--read-utf8-body (stream limit source)
-  "Read a bounded UTF-8 response body from a binary HTTP exchange."
-  (let ((octet-limit (* 4 limit))
-        (octets      (make-array (min (* 4 limit) 256)
-                            :element-type '(unsigned-byte 8)
-                            :adjustable   t
-                            :fill-pointer 0)))
-    (loop for octet = (read-byte stream nil nil)
-          while octet
-          do (when (>= (length octets) octet-limit)
-               (mcp-message-too-large-error source limit))
-             (vector-push-extend octet octets))
+(-> mcp-http--body-length (t) (or null (integer 0)))
+(defun mcp-http--body-length (headers)
+  "Return the Content-Length of an identity body without transfer coding."
+  (let ((encoding (mcp-http--header-value headers "Content-Encoding"))
+        (length   (mcp-http--header-value headers "Content-Length")))
+    (unless (or (mcp-http--header-value headers "Transfer-Encoding")
+                (and encoding (not (equalp encoding "identity"))))
+      (when length
+        (let ((count (if (stringp length) (parse-integer length :junk-allowed t) length)))
+          (unless (and (typep count '(integer 0))
+                       (or (integerp length)
+                           (every (lambda (character) (find character "0123456789")) length)))
+            (error 'mcp-protocol-error :message "Invalid HTTP Content-Length."))
+          count)))))
+
+(-> mcp-http--read-utf8-body (stream integer string &key (:length (or null (integer 0)))) string)
+(defun mcp-http--read-utf8-body (stream limit source &key length)
+  "Read a bounded UTF-8 body. If LENGTH is given, read exactly that many octets."
+  (let* ((octet-limit (* 4 limit))
+         (octets      (make-array (min octet-limit 256 (or length 256))
+                                  :element-type '(unsigned-byte 8)
+                                  :adjustable   t
+                                  :fill-pointer 0)))
+    (when (and length (> length octet-limit))
+      (mcp-message-too-large-error source limit))
+    (loop until (and length (= (length octets) length))
+          do (let ((octet (read-byte stream nil nil)))
+               (unless octet
+                 (when length
+                   (error 'mcp-protocol-error :message "The MCP HTTP body ended before Content-Length."))
+                 (return))
+               (when (>= (length octets) octet-limit)
+                 (mcp-message-too-large-error source limit))
+               (vector-push-extend octet octets)))
     (let ((text (babel:octets-to-string octets :encoding ':utf-8)))
       (when (> (length text) limit)
         (mcp-message-too-large-error source limit))
       text)))
 
-(-> mcp-http--body->string
-    (mcp-streamable-http-transport t string)
-    string)
-(defun mcp-http--body->string (transport body source)
-  "Read response BODY within TRANSPORT's configured character limit."
-  (let ((limit (mcp-http-transport-maximum-message-characters transport)))
+(-> mcp-http--body->string (mcp-streamable-http-transport t string &key (:headers t)) string)
+(defun mcp-http--body->string (transport body source &key headers)
+  "Decode the response body within the configured character limit."
+  (let ((limit  (mcp-http-transport-maximum-message-characters transport))
+        (length (mcp-http--body-length headers)))
     (cond
-      ((null body)
-       "")
-      ((stringp body)
-       (when (> (length body) limit)
-         (mcp-message-too-large-error source limit))
-       body)
       ((streamp body)
-       (if (subtypep (stream-element-type body) 'character)
-           (stream-read-bounded-string body limit source)
-           (mcp-http--read-utf8-body body limit source)))
+       (mcp-http--read-utf8-body body limit source :length length))
+      ((or (null body) (typep body '(vector (unsigned-byte 8))))
+       (when (and length (/= length (length body)))
+         (error 'mcp-protocol-error :message "The MCP HTTP body does not match Content-Length."))
+       (when (> (length body) (* 4 limit))
+         (mcp-message-too-large-error source limit))
+       (let ((text (if body (babel:octets-to-string body :encoding ':utf-8) "")))
+         (when (> (length text) limit)
+           (mcp-message-too-large-error source limit))
+         text))
       (t
-       (error 'mcp-protocol-error
-              :message "The MCP HTTP response body is not readable."
-              :method  nil
-              :payload nil)))))
+       (error 'mcp-protocol-error :message "The MCP HTTP response body is not binary.")))))
+
+(-> mcp-http--require-empty-ack (mcp-streamable-http-transport t t &key (:headers t)) null)
+(defun mcp-http--require-empty-ack (transport body message &key headers)
+  "Check that an acknowledgement has no framed message body."
+  (when (or (mcp-http--header-value headers "Content-Length")
+            (mcp-http--header-value headers "Transfer-Encoding")
+            (and (vectorp body) (plusp (length body))))
+    (unless (zerop (length (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                       (mcp-http--body->string transport body "MCP HTTP acknowledgement"
+                                                               :headers headers))))
+      (error 'mcp-protocol-error
+             :message "The MCP HTTP acknowledgement contained a body."
+             :method  (json-get message "method"))))
+  nil)
 
 (-> mcp-http--response-message
     (string &key (:limit integer))
@@ -647,41 +729,53 @@ protocol checks."
   nil)
 
 (-> mcp-http--check-modern-post-error
-    (mcp-streamable-http-transport t t &key (:status integer))
+    (mcp-streamable-http-transport t t &key (:status integer) (:headers t))
     null)
-(defun mcp-http--check-modern-post-error (transport message body &key status)
-  "Read bounded JSON-RPC errors on modern POST, or mark a legacy probe response."
+(defun mcp-http--check-modern-post-error (transport message body &key status headers)
+  "Signal a recognized modern RPC error or classify a discovery rejection."
   (let* ((method      (json-get message "method"))
-         (response
-           (and (member status '(400 404))
-                (handler-case
-                    (mcp-http--response-message
-                     (mcp-http--body->string transport body "MCP HTTP error response")
-                     :limit (mcp-http-transport-maximum-message-characters transport))
-                  (mcp-protocol-error () nil))))
-         (error-value (and (hash-table-p response) (json-get response "error")))
-         (code        (and (hash-table-p error-value) (json-get error-value "code"))))
-    (when (and (hash-table-p response)
-               (equal (json-get response "id") (json-get message "id"))
-               (or (mcp-modern-rpc-error-code-p code)
-                   (and (eql status 404) (eql code -32601)))
-               (eq (json-rpc-message-validate response) ':response))
-      (error 'mcp-rpc-error
+         (discover-p  (equal method "server/discover"))
+         (fallback-p  (and discover-p (member status '(400 404 405))))
+         (text        (mcp-http--body->string transport body "MCP HTTP error response"
+                                             :headers headers))
+         (response    (handler-case
+                          (let ((value (json-decode text
+                                                    :limit       (mcp-http-transport-maximum-message-characters transport)
+                                                    :source-name "MCP HTTP error response")))
+                            (when (eq (json-rpc-message-validate value :allow-unassigned-error-id-p t)
+                                      ':response)
+                              value))
+                        (mcp-message-too-large (condition)
+                          (error condition))
+                        (mcp-protocol-error () nil)))
+         (error-value (and response (json-get response "error")))
+         (code        (and (hash-table-p error-value) (json-get error-value "code")))
+         (identifier  (and response (json-get response "id"))))
+    (when (or (and (mcp-modern-rpc-error-code-p code)
+                   (or (null identifier) (equal identifier (json-get message "id"))))
+              (and (= status 404) (eql code -32601)
+                   identifier (equal identifier (json-get message "id"))))
+      (error 'mcp-modern-http-rpc-error
              :message (json-get error-value "message")
              :method  method
              :payload response
              :code    code
-             :data    (json-get error-value "data")))
-    (when (and (eql status 400) (equal method "server/discover"))
+             :data    (json-get error-value "data")
+             :status  status))
+    (when fallback-p
       (error 'mcp-legacy-http-probe-response
-             :message   "The discovery probe received an unrecognized HTTP 400."
-             :transport transport
-             :cause     nil))))
+             :message   "The discovery probe received an unrecognized HTTP rejection."
+             :transport transport)))
+  nil)
 
 (defmethod mcp-transport-legacy-probe-error-p
     ((transport mcp-streamable-http-transport) condition)
-  "Permit fallback only for an unrecognized HTTP discovery rejection."
-  (typep condition 'mcp-legacy-http-probe-response))
+  "Permit legacy discovery after an unrecognized HTTP or RPC rejection."
+  (or (typep condition 'mcp-legacy-http-probe-response)
+      (and (typep condition 'mcp-rpc-error)
+           (not (typep condition 'mcp-modern-http-rpc-error))
+           (equal (mcp-protocol-error-method condition) "server/discover")
+           (not (mcp-modern-rpc-error-code-p (mcp-rpc-error-code condition))))))
 
 (-> mcp-http--exchange
     (mcp-streamable-http-transport keyword
@@ -690,117 +784,78 @@ protocol checks."
           (:timeout real)
           (:operation string)
           (:last-event-identifier t)
-          (:streaming-p boolean))
+          (:streaming-p boolean)
+          (:url string)
+          (:legacy-sse-p boolean))
     (values t integer t))
 (defun mcp-http--exchange
     (transport method
-     &key message deadline timeout operation last-event-identifier streaming-p)
-  "Perform one bounded HTTP METHOD and return its owned body, status, and headers."
+     &key message deadline timeout operation last-event-identifier streaming-p
+       (url (mcp-http-transport-url transport)) legacy-sse-p)
+  "Perform one HTTP exchange and return the owned binary body, status, and headers."
   (unless (mcp-transport-open-p transport)
     (error 'mcp-transport-error
            :message   "The MCP HTTP transport is closed."
-           :transport transport
-           :cause     nil))
-  (let* ((remaining
-           (mcp-http--require-time-remaining
-            transport deadline
-            :timeout   timeout
-            :operation operation))
-         (request-headers
-           (mcp-http--request-headers
-            transport
-            :method                method
-            :message               message
-            :last-event-identifier last-event-identifier))
-         (request-session
-           (mcp-http--header-value request-headers "Mcp-Session-Id"))
-         (modern-p
-           (equal (mcp-http-transport-protocol-version transport)
-                  *mcp-modern-protocol-version*))
-         (initialize-request-p
-           (and (eq method ':post)
-                (hash-table-p message)
-                (string= (json-get message "method" "")
-                         "initialize"))))
+           :transport transport))
+  (let* ((remaining       (mcp-http--require-time-remaining transport deadline
+                                                             :timeout timeout :operation operation))
+         (request-headers (mcp-http--request-headers transport :method method :message message
+                                                     :last-event-identifier last-event-identifier))
+         (request-session (mcp-http--header-value request-headers "Mcp-Session-Id"))
+         (modern-p        (mcp-http--modern-p transport))
+         (initialize-p    (and (eq method ':post) (hash-table-p message)
+                               (equal (json-get message "method") "initialize"))))
     (handler-case
-        (multiple-value-bind (body status headers)
-            (apply
-             #'dexador:request
-             (mcp-http-transport-url transport)
-             :method        method
-             :headers       request-headers
-             :want-stream   t
-             :connect-timeout
-             (min remaining
-                  (mcp-http-transport-connect-timeout transport))
-             :read-timeout  (unless streaming-p remaining)
-             :max-redirects 0
-             ;; Dexador's character decoder fills ahead, which stalls silent SSE.
-             :force-binary  streaming-p
-             :force-string  (not streaming-p)
-             :keep-alive    nil
-             (when message
-               (list
-                :content
-                (json-encode
-                 message
-                 :limit
-                 (mcp-http-transport-maximum-message-characters
-                  transport)))))
-          (let ((body-released-p nil))
+        (multiple-value-bind (body status headers status-cause)
+            (handler-case
+                (apply #'dexador:request url
+                       :method          method
+                       :headers         request-headers
+                       :want-stream     t
+                       :connect-timeout (min remaining (mcp-http-transport-connect-timeout transport))
+                       :read-timeout    (unless streaming-p remaining)
+                       :max-redirects   0
+                       :force-binary    t
+                       :keep-alive      nil
+                       (when message
+                         (list :content (json-encode message :limit
+                                                     (mcp-http-transport-maximum-message-characters transport)))))
+              (dexador.error:http-request-failed (cause)
+                (values (dexador.error:response-body cause)
+                        (dexador.error:response-status cause)
+                        (dexador.error:response-headers cause)
+                        cause)))
+          (let ((released-p nil))
             (unwind-protect
                  (progn
                    (unless (<= 200 status 299)
-                      (when (and modern-p (eq method ':post))
-                        (mcp-http--check-modern-post-error transport message body :status status))
                      (when (= status 404)
-                       (mcp-http--expire-session
-                        transport request-session nil))
-                     (error 'mcp-transport-error
-                            :message
-                            (format nil
-                                    "The MCP HTTP server returned status ~D."
-                                    status)
+                       (mcp-http--expire-session transport request-session status-cause))
+                     (when (and (>= status 400) (or modern-p initialize-p)
+                                (eq method ':post) (not legacy-sse-p))
+                       (mcp-http--check-modern-post-error transport message body :status status :headers headers))
+                     (error 'mcp-http-status-error
+                            :message   (format nil "The MCP HTTP server returned status ~D." status)
                             :transport transport
-                            :cause     nil))
-                   (unless modern-p
+                            :cause     status-cause
+                            :status    status))
+                   (unless (or modern-p legacy-sse-p (eq method ':delete))
                      (mcp-http--stage-initialize-session-header
-                      transport
-                      (mcp-http--header-value headers "Mcp-Session-Id")
+                      transport (mcp-http--header-value headers "Mcp-Session-Id")
                       :request-session          request-session
-                      :initialize-request-p     initialize-request-p
+                      :initialize-request-p     initialize-p
                       :allow-repeated-session-p (eq method ':post)))
-                   (setf body-released-p t)
+                   (setf released-p t)
                    (values body status headers))
-              (unless body-released-p
+              (unless released-p
                 (mcp-http--close-body body)))))
-      (dexador.error:http-request-failed (cause)
-        (let ((status (dexador.error:response-status cause)))
-            (let ((body (dexador.error:response-body cause)))
-              (unwind-protect
-                   (when (and modern-p (eq method ':post))
-                     (mcp-http--check-modern-post-error transport message body :status status))
-                (mcp-http--close-body body)))
-          (when (eql status 404)
-            (mcp-http--expire-session
-             transport request-session cause))
-          (error 'mcp-transport-error
-                 :message
-                 (format nil "The MCP HTTP server returned status ~A."
-                         status)
-                 :transport transport
-                 :cause     cause)))
       (mcp-error (condition)
         (error condition))
       (error (cause)
         (if (mcp-http--timeout-condition-p cause)
-            (mcp-http--signal-timeout
-             transport timeout
-             :operation operation
-             :cause     cause)
+            (mcp-http--signal-timeout transport timeout :operation operation :cause cause)
             (error 'mcp-transport-error
-                   :message
-                   (format nil "The MCP HTTP request failed: ~A" cause)
+                   :message   (format nil "The MCP HTTP request failed: ~A" cause)
                    :transport transport
                    :cause     cause))))))
 
@@ -820,42 +875,24 @@ protocol checks."
     (mcp-streamable-http-transport hash-table
      &key (:deadline integer) (:timeout real))
     null)
-(defun mcp-http--send-server-response
-    (transport response &key deadline timeout)
-  "POST one JSON-RPC RESPONSE generated for the server."
-  (multiple-value-bind (body status headers)
-      (mcp-http--exchange
-       transport ':post
-       :message   response
-       :deadline  deadline
-       :timeout   timeout
-       :operation "MCP HTTP server response")
-    (declare (ignore headers))
-    (unwind-protect
-         (progn
-           (unless (= status 202)
-             (error 'mcp-protocol-error
-                    :message
-                    (format nil
-                            "The MCP server acknowledged a client response with status ~D, not 202."
-                            status)
-                    :method  nil
-                    :payload nil))
-           (let ((text
-                   (mcp-http--body->string
-                    transport body
-                    "MCP HTTP server-response acknowledgement")))
-             (unless (zerop
-                      (length
-                       (string-trim
-                        '(#\Space #\Tab #\Newline #\Return)
-                        text)))
-               (error 'mcp-protocol-error
-                      :message
-                      "The MCP server-response acknowledgement contained a body."
-                      :method  nil
-                      :payload nil))))
-      (mcp-http--close-body body)))
+(defun mcp-http--send-server-response (transport response &key deadline timeout)
+  "POST one JSON-RPC response to the server."
+  (if (mcp-http-transport-legacy-sse-p transport)
+      (mcp-http--legacy-post transport response :deadline deadline :timeout timeout)
+      (multiple-value-bind (body status headers)
+          (mcp-http--exchange transport ':post
+                              :message   response
+                              :deadline  deadline
+                              :timeout   timeout
+                              :operation "MCP HTTP server response")
+        (unwind-protect
+             (progn
+               (unless (= status 202)
+                 (error 'mcp-protocol-error
+                        :message (format nil "The MCP server acknowledged a client response with status ~D, not 202."
+                                         status)))
+               (mcp-http--require-empty-ack transport body response :headers headers))
+          (mcp-http--close-body body))))
   nil)
 
 (-> mcp-http--modern-p (mcp-streamable-http-transport) boolean)
@@ -1007,14 +1044,16 @@ protocol checks."
           (:timeout (or null real))
           (:last-event-identifier t)
           (:retry-milliseconds integer)
-          (:reject-responses-p boolean) (:receive (or null function)) (:watch-p boolean))
+          (:reject-responses-p boolean) (:receive (or null function)) (:watch-p boolean)
+          (:on-event (or null function)))
     (values t boolean t integer boolean))
 (defun mcp-http--read-sse-fragment
     (transport stream expected-identifier
      &key deadline timeout last-event-identifier retry-milliseconds
-        reject-responses-p receive watch-p)
+         reject-responses-p receive watch-p on-event)
   "Read one SSE fragment and return response state needed for resumption."
   (let ((data-lines        nil)
+        (event-type        "message")
         (data-characters   0)
         (matching-response nil)
         (matching-p        nil)
@@ -1023,39 +1062,37 @@ protocol checks."
     (labels ((clear-event ()
                "Clear the accumulated data for the next SSE event."
                (setf data-lines nil
-                     data-characters 0))
+                      data-characters 0
+                      event-type "message"))
 
              (finish-event ()
-               "Decode and dispatch the accumulated SSE event data."
+               "Dispatch the accumulated SSE event data."
                (when data-lines
-                 (let* ((document
-                          (format nil "~{~A~^~%~}"
-                                  (nreverse data-lines)))
-                        (trimmed
-                          (string-trim
-                           '(#\Space #\Tab #\Newline #\Return)
-                           document)))
-                   (clear-event)
-                   (when (plusp (length trimmed))
-                     (setf progress-p t)
-                     (let ((message (json-decode
-                                     trimmed
-                                     :limit       limit
-                                     :source-name "MCP SSE event data")))
-                       (if (and receive
-                                (eq (json-rpc-message-validate message) ':notification))
-                           (unless (funcall receive message)
-                             (return-from mcp-http--read-sse-fragment
-                               (values nil nil last-event-identifier retry-milliseconds progress-p)))
-                           (multiple-value-setq (matching-response matching-p)
-                             (mcp-http--dispatch-server-message
-                              transport message
-                              :expected-identifier expected-identifier
-                              :deadline            deadline
-                              :timeout             timeout
-                               :reject-responses-p reject-responses-p)))
-                       (when (and watch-p matching-p)
-                         (setf matching-response (mcp-subscription--project-watch-response matching-response)))))))))
+                 (let ((text (format nil "~{~A~^~%~}" (nreverse data-lines)))
+                       (type event-type))
+                   (setf text (string-trim '(#\Space #\Tab #\Newline #\Return) text))
+                   (cond
+                     (on-event
+                      (setf progress-p t)
+                      (funcall on-event type text))
+                     ((plusp (length text))
+                      (setf progress-p t)
+                      (let ((message (json-decode text :limit limit :source-name "MCP SSE event data")))
+                        (if (and receive
+                                 (eq (json-rpc-message-validate message) ':notification))
+                            (unless (funcall receive message)
+                              (return-from mcp-http--read-sse-fragment
+                                (values nil nil last-event-identifier retry-milliseconds progress-p)))
+                            (multiple-value-setq (matching-response matching-p)
+                              (mcp-http--dispatch-server-message
+                               transport message
+                               :expected-identifier expected-identifier
+                               :deadline            deadline
+                               :timeout             timeout
+                               :reject-responses-p  reject-responses-p)))
+                        (when (and watch-p matching-p)
+                          (setf matching-response (mcp-subscription--project-watch-response matching-response))))))))
+               (clear-event)))
       (loop
         (when deadline
           (mcp-http--require-time-remaining
@@ -1084,6 +1121,8 @@ protocol checks."
                            "MCP SSE event data" limit))
                         (incf data-characters additional)
                         (push value data-lines)))
+                     ((and on-event (string= field "event"))
+                      (setf event-type (if (zerop (length value)) "message" value)))
                      ((string= field "id")
                       (unless (or watch-p (find (code-char 0) value))
                        (setf last-event-identifier value)))
@@ -1094,7 +1133,8 @@ protocol checks."
           (when matching-p
             (return))
           (when end-of-file-p
-            (finish-event)
+            (unless on-event
+              (finish-event))
             (return)))))
     (values matching-response
             matching-p
@@ -1306,22 +1346,29 @@ protocol checks."
   (let ((projected
           (or (handler-case
                   (let ((value (funcall (mcp-http--listener-failure-projector
-                                        transport)
+                                         transport)
                                        condition)))
                     (and (typep value 'condition) value))
                 (error () nil))
               (make-condition 'mcp-transport-error
-                              :message "MCP HTTP listener failure could not be projected."
+                              :message   "MCP HTTP listener failure could not be projected."
                               :transport nil
-                              :cause nil))))
-    (with-lock-held ((mcp-http-transport-state-lock transport))
-      (when (= generation
-               (mcp-http-transport-listener-generation transport))
-        (setf (mcp-http-transport-listener-stopping-p transport) t
-              (mcp-http-transport-listener-support-state transport) ':failed
-              (mcp-http-transport-listener-failure transport) projected)
-        (condition-notify
-         (mcp-http-transport-listener-condition-variable transport)))))
+                              :cause     nil))))
+    (let ((body
+            (with-lock-held ((mcp-http-transport-state-lock transport))
+              (when (and (= generation (mcp-http-transport-listener-generation transport))
+                         (or (not (mcp-http-transport-legacy-sse-p transport))
+                             (mcp-http--listener-active-p-unlocked transport generation)))
+                (setf (mcp-http-transport-listener-stopping-p transport) t
+                      (mcp-http-transport-listener-support-state transport) ':failed
+                      (mcp-http-transport-listener-failure transport) projected)
+                (condition-notify (mcp-http-transport-listener-condition-variable transport))
+                (when (mcp-http-transport-legacy-sse-p transport)
+                  (setf (mcp-http-transport-legacy-callbacks transport) nil)
+                  (condition-notify (mcp-http-transport-legacy-callback-condition transport))
+                  (mcp-http--wake-legacy-requests-unlocked transport)
+                  (mcp-http-transport-listener-body transport))))))
+      (mcp-http--close-body body)))
   nil)
 
 (-> mcp-http--listener-wait-before-resumption
@@ -1371,7 +1418,7 @@ protocol checks."
                :connect-timeout connect-timeout
                :read-timeout    nil
                :max-redirects   0
-               :force-string    t
+               :force-binary    t
                :keep-alive      nil))
           (let ((released-p nil))
             (unwind-protect
@@ -1569,28 +1616,37 @@ protocol checks."
        (not (thread-alive-p thread))))))
 
 (-> mcp-http--stop-idle-listener
-    (mcp-streamable-http-transport)
+    (mcp-streamable-http-transport &key (:failed-start-generation (or null integer)))
     null)
-(defun mcp-http--stop-idle-listener (transport)
-  "Stop TRANSPORT's listener, closing its body before bounded joining."
-  (multiple-value-bind (thread body)
+(defun mcp-http--stop-idle-listener (transport &key failed-start-generation)
+  "Stop the HTTP listener and any HTTP+SSE callbacks.
+
+If FAILED-START-GENERATION is given, undo the partial start of that listener."
+  (multiple-value-bind (thread body callback-thread)
       (with-lock-held ((mcp-http-transport-state-lock transport))
+        (when failed-start-generation
+          (unless (= failed-start-generation (mcp-http-transport-listener-generation transport))
+            (return-from mcp-http--stop-idle-listener nil))
+          (setf (mcp-http-transport-legacy-sse-p transport) nil
+                (mcp-http-transport-legacy-post-url transport) nil))
         (incf (mcp-http-transport-listener-generation transport))
-        (setf (mcp-http-transport-listener-stopping-p transport) t)
-        (condition-notify
-         (mcp-http-transport-listener-condition-variable transport))
-        (values
-         (mcp-http-transport-listener-thread transport)
-         (mcp-http-transport-listener-body transport)))
+        (setf (mcp-http-transport-listener-stopping-p transport) t
+              (mcp-http-transport-legacy-callbacks transport) nil)
+        (mcp-http--wake-legacy-requests-unlocked transport)
+        (condition-notify (mcp-http-transport-listener-condition-variable transport))
+        (condition-notify (mcp-http-transport-legacy-callback-condition transport))
+        (values (mcp-http-transport-listener-thread transport)
+                (mcp-http-transport-listener-body transport)
+                (mcp-http-transport-legacy-callback-thread transport)))
     (mcp-http--close-body body)
-    (mcp-http--join-listener-thread
-     thread *mcp-http-idle-listener-join-timeout*)
+    (mcp-http--join-listener-thread thread *mcp-http-idle-listener-join-timeout*)
+    (mcp-http--join-listener-thread callback-thread *mcp-http-idle-listener-join-timeout*)
     (with-lock-held ((mcp-http-transport-state-lock transport))
-      (when (eq thread
-                (mcp-http-transport-listener-thread transport))
+      (when (eq thread (mcp-http-transport-listener-thread transport))
         (setf (mcp-http-transport-listener-thread transport) nil))
-      (when (eq body
-                (mcp-http-transport-listener-body transport))
+      (when (eq callback-thread (mcp-http-transport-legacy-callback-thread transport))
+        (setf (mcp-http-transport-legacy-callback-thread transport) nil))
+      (when (eq body (mcp-http-transport-listener-body transport))
         (setf (mcp-http-transport-listener-body transport) nil))))
   nil)
 
@@ -1620,8 +1676,10 @@ protocol checks."
 
 (defmethod mcp-transport-session-ready
     ((transport mcp-streamable-http-transport))
-  "Start the owned idle GET listener for the initialized HTTP session."
-  (mcp-http--start-idle-listener transport))
+  "Start an idle GET listener for an initialized Streamable HTTP session."
+  (unless (mcp-http-transport-legacy-sse-p transport)
+    (mcp-http--start-idle-listener transport))
+  transport)
 
 (-> mcp-http--call-with-timeout
     (mcp-streamable-http-transport real function
@@ -1635,11 +1693,313 @@ protocol checks."
         (funcall function))
     (mcp-error (condition)
       (error condition))
-    (ls-compat:timeout-expired (cause)
-      (mcp-http--signal-timeout
-       transport timeout
-       :operation operation
-       :cause     cause))))
+    (error (cause)
+      (if (mcp-http--timeout-condition-p cause)
+          (mcp-http--signal-timeout transport timeout :operation operation :cause cause)
+          (error 'mcp-transport-error
+                 :message   (format nil "~A failed: ~A" operation cause)
+                 :transport transport
+                 :cause     cause)))))
+
+
+;;;; -- HTTP+SSE --
+
+(defclass mcp-http-legacy-pending-request ()
+  ((initialize-p
+    :initarg       :initialize-p
+    :reader        mcp-http--legacy-initialize-p
+    :documentation "Whether this request negotiates the protocol version.")
+   (response
+    :initform      nil
+    :accessor      mcp-http--legacy-response
+    :documentation "The response received for this request.")
+   (ready
+    :initform      (make-condition-variable)
+    :reader        mcp-http--legacy-response-ready
+    :documentation "The condition used to wake the request thread."))
+  (:documentation "A request awaiting a response on the HTTP+SSE stream."))
+
+(-> mcp-http--wake-legacy-requests-unlocked (mcp-streamable-http-transport) null)
+(defun mcp-http--wake-legacy-requests-unlocked (transport)
+  "Wake all HTTP+SSE request threads while holding the state lock."
+  (maphash (lambda (identifier pending)
+             (declare (ignore identifier))
+             (condition-notify (mcp-http--legacy-response-ready pending)))
+           (mcp-http-transport-legacy-pending-requests transport))
+  nil)
+
+(-> mcp-http--legacy-url (mcp-streamable-http-transport string) string)
+(defun mcp-http--legacy-url (transport reference)
+  "Resolve REFERENCE to an HTTP+SSE POST URL on the configured origin."
+  (flet ((effective-port (url)
+           (or (uri-port url) (if (string-equal (uri-scheme url) "https") 443 80))))
+    (or (handler-case
+            (when (and (plusp (length reference))
+                       (every (lambda (character)
+                                (and (> (char-code character) 32)
+                                     (/= (char-code character) 127)
+                                     (char/= character #\\)))
+                              reference))
+              (let* ((base     (uri (mcp-http-transport-url transport)))
+                     (endpoint (quri:merge-uris reference base)))
+                (when (and (member (uri-scheme endpoint) '("http" "https") :test #'string-equal)
+                           (string-equal (uri-scheme base) (uri-scheme endpoint))
+                           (uri-host endpoint)
+                           (string-equal (uri-host base) (uri-host endpoint))
+                           (= (effective-port base) (effective-port endpoint))
+                           (null (quri:uri-userinfo endpoint))
+                           (null (quri:uri-fragment endpoint)))
+                  (quri:render-uri endpoint))))
+          (error () nil))
+        (error 'mcp-protocol-error
+               :message "The MCP HTTP+SSE POST URL must be on the configured origin and contain no userinfo or fragment."
+               :method  "initialize"))))
+
+(-> mcp-http--legacy-post (mcp-streamable-http-transport hash-table &key (:deadline integer) (:timeout real)) null)
+(defun mcp-http--legacy-post (transport message &key deadline timeout)
+  "Send MESSAGE to the advertised HTTP+SSE endpoint."
+  (let ((url (with-lock-held ((mcp-http-transport-state-lock transport))
+               (when (mcp-http-transport-listener-failure transport)
+                 (error (mcp-http-transport-listener-failure transport)))
+               (unless (mcp-http-transport-listener-stopping-p transport)
+                 (mcp-http-transport-legacy-post-url transport)))))
+    (unless url
+      (error 'mcp-transport-error :message "The MCP HTTP+SSE stream is closed." :transport transport))
+    (let ((endpoint (mcp-http--legacy-url transport url)))
+      (mcp-http--call-with-exchange-scope
+       transport
+       (lambda ()
+         (mcp-http--call-with-timeout
+          transport
+          (mcp-http--require-time-remaining transport deadline :timeout timeout
+                                           :operation                   "MCP HTTP+SSE POST")
+          (lambda ()
+            (mcp-http--close-body
+             (mcp-http--exchange transport ':post :message message :deadline deadline
+                                 :timeout timeout :operation "MCP HTTP+SSE POST"
+                                 :url endpoint :legacy-sse-p t)))
+          :operation "MCP HTTP+SSE POST")))))
+  nil)
+
+(-> mcp-http--legacy-callback-loop (mcp-streamable-http-transport integer) null)
+(defun mcp-http--legacy-callback-loop (transport generation)
+  "Dispatch server callbacks in wire order without blocking the SSE reader."
+  (loop
+    (let ((message
+            (with-lock-held ((mcp-http-transport-state-lock transport))
+              (loop while (mcp-http--listener-active-p-unlocked transport generation)
+                    do (when (mcp-http-transport-legacy-callbacks transport)
+                         (return (pop (mcp-http-transport-legacy-callbacks transport))))
+                       (condition-wait (mcp-http-transport-legacy-callback-condition transport)
+                                       (mcp-http-transport-state-lock transport))))))
+      (unless message
+        (return))
+      (unless
+          (handler-case
+              (mcp-http--call-with-exchange-scope
+               transport
+               (lambda ()
+                 (handler-case
+                     (progn (mcp-http--dispatch-server-message transport message) t)
+                   (error (condition)
+                     (mcp-http--listener-record-failure transport generation condition)
+                     nil))))
+            (error (condition)
+              (mcp-http--listener-record-failure transport generation condition)
+              nil))
+        (return))))
+  nil)
+
+(-> mcp-http--legacy-read-endpoint (mcp-streamable-http-transport stream) string)
+(defun mcp-http--legacy-read-endpoint (transport body)
+  "Return the validated POST URL from the first HTTP+SSE event."
+  (mcp-http--read-sse-fragment
+   transport body nil :retry-milliseconds 0
+   :on-event
+   (lambda (type data)
+     (when (string= type "endpoint")
+       (let* ((url       (mcp-http--legacy-url transport data))
+              (projected (funcall (mcp-http-transport-legacy-ingress-projector transport) ':endpoint url)))
+         (unless (equal url projected)
+           (error 'mcp-protocol-error :message "The MCP HTTP+SSE POST URL was rejected."
+                                      :method  "initialize"))
+         (return-from mcp-http--legacy-read-endpoint url)))
+     (error 'mcp-protocol-error
+            :message "Expected an MCP HTTP+SSE endpoint event first."
+            :method  "initialize")))
+  (error 'mcp-protocol-error
+         :message "The MCP HTTP+SSE stream ended before the endpoint event."
+         :method  "initialize"))
+
+(-> mcp-http--legacy-dispatch (mcp-streamable-http-transport string integer) null)
+(defun mcp-http--legacy-dispatch (transport data generation)
+  "Deliver the response or queue the callback from DATA for GENERATION."
+  (let* ((received   (json-decode data :limit    (mcp-http-transport-maximum-message-characters transport)
+                                    :source-name "MCP SSE event data"))
+         (kind       (json-rpc-message-validate received))
+         (response-p (eq kind ':response))
+         (identifier (when response-p (json-get received "id")))
+         (requests   (mcp-http-transport-legacy-pending-requests transport))
+         (lock       (mcp-http-transport-state-lock transport))
+         (pending    (when response-p
+                       (with-lock-held (lock)
+                         (when (mcp-http--listener-active-p-unlocked transport generation)
+                           (gethash identifier requests)))))
+         (message    (unless (and response-p (null pending))
+                       (funcall (mcp-http-transport-legacy-ingress-projector transport)
+                                (if (and pending (mcp-http--legacy-initialize-p pending))
+                                    ':initialize-response
+                                    kind)
+                                received))))
+    (unless message
+      (return-from mcp-http--legacy-dispatch nil))
+    (unless (and (eq (json-rpc-message-validate message) kind)
+                 (or (not response-p) (equal identifier (json-get message "id"))))
+      (error 'mcp-protocol-error :message "The MCP HTTP+SSE ingress projector changed the message kind or response ID."))
+    (with-lock-held (lock)
+      (when (mcp-http--listener-active-p-unlocked transport generation)
+        (if response-p
+            (when (and (eq pending (gethash identifier requests))
+                       (null (mcp-http--legacy-response pending)))
+              (setf (mcp-http--legacy-response pending) message)
+              (condition-notify (mcp-http--legacy-response-ready pending)))
+            (progn
+              (when (>= (length (mcp-http-transport-legacy-callbacks transport)) 128)
+                (error 'mcp-transport-error
+                       :message   "The MCP HTTP+SSE callback queue is full."
+                       :transport transport))
+              (setf (mcp-http-transport-legacy-callbacks transport)
+                    (nconc (mcp-http-transport-legacy-callbacks transport) (list message)))
+              (condition-notify (mcp-http-transport-legacy-callback-condition transport)))))))
+  nil)
+
+(-> mcp-http--legacy-listener
+    (mcp-streamable-http-transport integer &key (:deadline integer) (:timeout real))
+    null)
+(defun mcp-http--legacy-listener (transport generation &key deadline timeout)
+  "Own one HTTP+SSE GET exchange and publish the validated POST URL."
+  (handler-case
+      (mcp-http--call-with-exchange-scope
+       transport
+       (lambda ()
+         (let ((body nil))
+           (unwind-protect
+                (handler-case
+                    (progn
+                      (let ((endpoint
+                              (mcp-http--call-with-timeout
+                               transport
+                               (mcp-http--require-time-remaining transport deadline :timeout timeout
+                                                                :operation                   "MCP HTTP+SSE GET")
+                               (lambda ()
+                                 (multiple-value-bind (stream status headers)
+                                     (mcp-http--exchange transport ':get :deadline deadline :timeout timeout
+                                                         :operation "MCP HTTP+SSE GET" :streaming-p t :legacy-sse-p t)
+                                   (setf body stream)
+                                   (unless (= status 200)
+                                     (error 'mcp-protocol-error :message "Expected HTTP 200 for the MCP HTTP+SSE GET."
+                                                                :method  "initialize"))
+                                   (mcp-http--require-sse-body body headers "initialize")
+                                   (unless (mcp-http--listener-publish-body transport generation body)
+                                     (return-from mcp-http--legacy-listener nil))
+                                   (mcp-http--legacy-read-endpoint transport body)))
+                               :operation "MCP HTTP+SSE GET")))
+                        (with-lock-held ((mcp-http-transport-state-lock transport))
+                          (unless (mcp-http--listener-active-p-unlocked transport generation)
+                            (return-from mcp-http--legacy-listener nil))
+                          (setf (mcp-http-transport-legacy-post-url transport) endpoint)
+                          (condition-notify (mcp-http-transport-listener-condition-variable transport))))
+                      (mcp-http--read-sse-fragment
+                       transport body nil :retry-milliseconds 0
+                       :on-event                              (lambda (type data)
+                                                                (when (mcp-http--listener-stop-requested-p transport generation)
+                                                                  (return-from mcp-http--legacy-listener nil))
+                                                                (when (string= type "message")
+                                                                  (mcp-http--legacy-dispatch transport data generation))))
+                      (error 'mcp-transport-error :message "The MCP HTTP+SSE stream ended." :transport transport))
+                  (error (condition)
+                    (unless (mcp-http--listener-stop-requested-p transport generation)
+                      (mcp-http--listener-record-failure transport generation condition))))
+             (mcp-http--listener-clear-body transport generation body)
+             (mcp-http--close-body body)))))
+    (error (condition)
+      (unless (mcp-http--listener-stop-requested-p transport generation)
+        (mcp-http--listener-record-failure transport generation condition))))
+  nil)
+
+(-> mcp-http--legacy-open (mcp-streamable-http-transport &key (:deadline integer) (:timeout real)) null)
+(defun mcp-http--legacy-open (transport &key deadline timeout)
+  "Start the HTTP+SSE listener and wait for the POST URL."
+  (let ((generation nil)
+        (started-p  nil)
+        (lock       (mcp-http-transport-state-lock transport)))
+    (unwind-protect
+         (with-lock-held (lock)
+           (unless (and (mcp-http-transport-open-p transport)
+                        (not (mcp-http-transport-legacy-sse-p transport)))
+             (error 'mcp-transport-error
+                    :message   "The MCP HTTP transport changed during initialization."
+                    :transport transport))
+           (setf generation (incf (mcp-http-transport-listener-generation transport))
+                 (mcp-http-transport-legacy-sse-p transport) t
+                 (mcp-http-transport-legacy-post-url transport) nil
+                 (mcp-http-transport-listener-stopping-p transport) nil
+                 (mcp-http-transport-listener-failure transport) nil
+                 (mcp-http-transport-legacy-callback-thread transport)
+                 (make-thread (lambda () (mcp-http--legacy-callback-loop transport generation))
+                              :name "mcparen HTTP+SSE callbacks")
+                 (mcp-http-transport-listener-thread transport)
+                 (make-thread (lambda () (mcp-http--legacy-listener transport generation
+                                                                   :deadline deadline :timeout timeout))
+                              :name "mcparen HTTP+SSE reader"))
+           (loop
+             (when (mcp-http-transport-listener-failure transport)
+               (error (mcp-http-transport-listener-failure transport)))
+             (unless (mcp-http--listener-active-p-unlocked transport generation)
+               (error 'mcp-transport-error :message "The MCP HTTP+SSE stream is closed." :transport transport))
+             (when (mcp-http-transport-legacy-post-url transport)
+               (setf started-p t)
+               (return))
+             (condition-wait (mcp-http-transport-listener-condition-variable transport) lock
+                             :timeout (mcp-http--require-time-remaining
+                                       transport deadline :timeout timeout :operation "MCP HTTP+SSE GET"))))
+      (when (and generation (not started-p))
+        (mcp-http--stop-idle-listener transport :failed-start-generation generation))))
+  nil)
+
+(-> mcp-http--legacy-request (mcp-streamable-http-transport hash-table &key (:deadline integer) (:timeout real)) hash-table)
+(defun mcp-http--legacy-request (transport request &key deadline timeout)
+  "POST REQUEST and wait for its response on the HTTP+SSE stream."
+  (let ((identifier (json-get request "id"))
+        (pending    (make-instance 'mcp-http-legacy-pending-request
+                                   :initialize-p (equal (json-get request "method") "initialize")))
+        (requests   (mcp-http-transport-legacy-pending-requests transport))
+        (lock       (mcp-http-transport-state-lock transport)))
+    (unless (json-rpc-identifier-p identifier)
+      (error 'mcp-protocol-error :message "An MCP request requires a valid JSON-RPC identifier."))
+    (with-lock-held (lock)
+      (when (gethash identifier requests)
+        (error 'mcp-protocol-error :message "The MCP request identifier is already in use."))
+      (setf (gethash identifier requests) pending))
+    (unwind-protect
+         (progn
+           (mcp-http--legacy-post transport request :deadline deadline :timeout timeout)
+           (with-lock-held (lock)
+             (loop
+               (when (mcp-http--legacy-response pending)
+                 (return (mcp-http--legacy-response pending)))
+               (unless (eq (gethash identifier requests) pending)
+                 (error 'mcp-transport-error :message "The MCP HTTP+SSE connection changed." :transport transport))
+               (when (mcp-http-transport-listener-failure transport)
+                 (error (mcp-http-transport-listener-failure transport)))
+               (when (mcp-http-transport-listener-stopping-p transport)
+                 (error 'mcp-transport-error :message "The MCP HTTP+SSE stream is closed." :transport transport))
+               (condition-wait (mcp-http--legacy-response-ready pending) lock
+                               :timeout (mcp-http--require-time-remaining
+                                         transport deadline :timeout timeout :operation "MCP HTTP+SSE request")))))
+      (with-lock-held (lock)
+        (when (eq (gethash identifier requests) pending)
+          (remhash identifier requests))))))
 
 (defvar *mcp-http-listener-stop-tag* nil
   "Identity of the interruptible subscription read on the current thread.")
@@ -1701,7 +2061,7 @@ protocol checks."
                              transport timeout
                              (lambda ()
                                (mcp-http--response-message
-                                (mcp-http--body->string transport body "MCP subscription error")
+                                (mcp-http--body->string transport body "MCP subscription error" :headers headers)
                                 :limit (mcp-http-transport-maximum-message-characters transport)))
                              :operation "MCP subscription error response")))
                       (unless (nth-value 1 (gethash "error" response))
@@ -1740,73 +2100,90 @@ protocol checks."
 
 (defmethod mcp-transport-listen
     ((transport mcp-streamable-http-transport) request timeout &key receive install-cancel)
-  "Own one public subscription POST and its response stream until completion."
+  "Read a modern subscription from the response to a Streamable HTTP POST."
+  (when (mcp-http-transport-legacy-sse-p transport)
+    (error 'mcp-protocol-error :message "MCP subscriptions/listen requires Streamable HTTP."
+                               :method  (json-get request "method")))
   (mcp-http--listen transport request timeout :receive receive :install-cancel install-cancel))
+
+(-> mcp-http--streamable-request
+    (mcp-streamable-http-transport hash-table &key (:deadline integer) (:timeout real))
+    (values (or null hash-table) boolean))
+(defun mcp-http--streamable-request (transport request &key deadline timeout)
+  "Return the response to REQUEST and NIL, or NIL and true for HTTP+SSE fallback."
+  (let ((method     (json-get request "method"))
+        (identifier (json-get request "id")))
+    (values
+     (mcp-http--call-with-exchange-scope
+      transport
+      (lambda ()
+        (mcp-http--call-with-timeout
+         transport timeout
+         (lambda ()
+           (multiple-value-bind (body status headers)
+               (handler-case
+                   (mcp-http--exchange transport ':post :message request :deadline deadline
+                                       :timeout timeout :operation "MCP HTTP request")
+                 (mcp-http-status-error (condition)
+                   (unless (and (equal method "initialize")
+                                (member (mcp-http-status-error-status condition) '(400 404 405)))
+                     (error condition))
+                   (return-from mcp-http--streamable-request
+                     (values nil t))))
+             (declare (ignore status))
+             (unwind-protect
+                  (let ((content-type (mcp-http--header-value headers "Content-Type")))
+                    (cond
+                      ((mcp-http--content-type-p content-type "text/event-stream")
+                       (mcp-http--require-sse-body body headers method)
+                       (if (mcp-http--modern-p transport)
+                           (multiple-value-bind (response matched-p)
+                               (mcp-http--read-sse-fragment
+                                transport body identifier
+                                :deadline deadline :timeout timeout :retry-milliseconds 0)
+                             (unless matched-p
+                               (error 'mcp-transport-error
+                                      :message   "The modern MCP SSE response ended early."
+                                      :transport transport))
+                             response)
+                           (mcp-http--read-sse-response
+                            transport body identifier :deadline deadline :timeout timeout)))
+                      ((mcp-http--content-type-p content-type "application/json")
+                       (mcp-http--response-message
+                        (mcp-http--body->string transport body "MCP HTTP JSON response" :headers headers)
+                        :limit (mcp-http-transport-maximum-message-characters transport)))
+                      (t
+                       (error 'mcp-protocol-error
+                              :message (format nil "The MCP HTTP response has unsupported content type ~S."
+                                               content-type)
+                              :method  method))))
+               (mcp-http--close-body body))))
+         :operation "MCP HTTP request")))
+     nil)))
 
 (defmethod mcp-transport-request
     ((transport mcp-streamable-http-transport) request timeout)
-  "Send REQUEST and read JSON or resumable SSE under one deadline."
-  (let ((deadline   (mcp-http--deadline timeout))
-        (method     (json-get request "method"))
-        (identifier (json-get request "id")))
-    (mcp-http--call-with-exchange-scope
-     transport
-     (lambda ()
-       (mcp-http--call-with-timeout
-        transport timeout
-        (lambda ()
-          (multiple-value-bind (body status headers)
-              (mcp-http--exchange
-               transport ':post
-               :message   request
-               :deadline  deadline
-               :timeout   timeout
-               :operation "MCP HTTP request")
-            (declare (ignore status))
-            (unwind-protect
-                 (let ((content-type
-                         (mcp-http--header-value headers "Content-Type")))
-                   (cond
-                     ((mcp-http--content-type-p
-                       content-type "text/event-stream")
-                      (mcp-http--require-sse-body body headers method)
-                      (if (mcp-http--modern-p transport)
-                          (multiple-value-bind (response matched-p)
-                              (mcp-http--read-sse-fragment
-                               transport body identifier
-                               :deadline deadline :timeout timeout :retry-milliseconds 0)
-                            (unless matched-p
-                              (error 'mcp-transport-error
-                                     :message   "The modern MCP SSE response ended early."
-                                     :transport transport
-                                     :cause     nil))
-                            response)
-                          (mcp-http--read-sse-response
-                           transport body identifier
-                           :deadline deadline
-                           :timeout  timeout)))
-                     ((mcp-http--content-type-p
-                       content-type "application/json")
-                      (mcp-http--response-message
-                       (mcp-http--body->string
-                        transport body "MCP HTTP JSON response")
-                       :limit
-                       (mcp-http-transport-maximum-message-characters
-                        transport)))
-                     (t
-                      (error 'mcp-protocol-error
-                             :message
-                             (format nil
-                                     "The MCP HTTP response has unsupported content type ~S."
-                                     content-type)
-                             :method  method
-                             :payload nil))))
-              (mcp-http--close-body body))))
-        :operation "MCP HTTP request")))))
+  "Send REQUEST using the selected HTTP binding."
+  (let ((deadline (mcp-http--deadline timeout)))
+    (if (mcp-http-transport-legacy-sse-p transport)
+        (mcp-http--legacy-request transport request :deadline deadline :timeout timeout)
+        (multiple-value-bind (response try-http-sse-p)
+            (mcp-http--streamable-request transport request :deadline deadline :timeout timeout)
+          (if try-http-sse-p
+              (let ((legacy-request (alexandria:copy-hash-table request)))
+                (setf (gethash "params" legacy-request)
+                      (alexandria:copy-hash-table (json-get request "params")))
+                (setf (gethash "protocolVersion" (json-get legacy-request "params")) "2024-11-05")
+                (mcp-http--legacy-open transport :deadline deadline :timeout timeout)
+                (mcp-http--legacy-request transport legacy-request :deadline deadline :timeout timeout))
+              response)))))
 
 (defmethod mcp-transport-notify
     ((transport mcp-streamable-http-transport) notification timeout)
-  "Send NOTIFICATION and require the protocol-defined empty 202 response."
+  "Send NOTIFICATION over the selected HTTP binding."
+  (when (mcp-http-transport-legacy-sse-p transport)
+    (return-from mcp-transport-notify
+      (mcp-http--legacy-post transport notification :deadline (mcp-http--deadline timeout) :timeout timeout)))
   (let ((deadline (mcp-http--deadline timeout)))
     (mcp-http--call-with-exchange-scope
      transport
@@ -1815,85 +2192,26 @@ protocol checks."
         transport timeout
         (lambda ()
           (multiple-value-bind (body status headers)
-              (mcp-http--exchange
-               transport ':post
-               :message   notification
-               :deadline  deadline
-               :timeout   timeout
-               :operation "MCP HTTP notification")
-            (declare (ignore headers))
+              (mcp-http--exchange transport ':post
+                                  :message   notification
+                                  :deadline  deadline
+                                  :timeout   timeout
+                                  :operation "MCP HTTP notification")
             (unwind-protect
                  (progn
                    (unless (= status 202)
                      (error 'mcp-protocol-error
-                            :message
-                            (format nil
-                                    "The MCP server acknowledged a notification with status ~D, not 202."
-                                    status)
-                            :method  (json-get notification "method")
-                            :payload nil))
-                   (let ((text
-                           (mcp-http--body->string
-                            transport body
-                            "MCP HTTP notification acknowledgement")))
-                     (unless (zerop
-                              (length
-                               (string-trim
-                                '(#\Space #\Tab #\Newline #\Return)
-                                text)))
-                       (error 'mcp-protocol-error
-                              :message
-                              "The MCP notification acknowledgement contained a body."
-                              :method  (json-get notification "method")
-                              :payload nil))))
+                            :message (format nil "The MCP server acknowledged a notification with status ~D, not 202."
+                                             status)
+                            :method  (json-get notification "method")))
+                   (mcp-http--require-empty-ack transport body notification :headers headers))
               (mcp-http--close-body body))))
         :operation "MCP HTTP notification"))))
   nil)
 
-(defmethod mcp-transport-close
-    ((transport mcp-streamable-http-transport))
-  "End the server session when possible and clear all negotiated state."
-  (mcp-http--stop-idle-listener transport)
-  (multiple-value-bind (open-p session-identifier)
-      (with-lock-held ((mcp-http-transport-state-lock transport))
-        (values
-         (mcp-http-transport-open-p transport)
-         (mcp-http-transport-session-identifier transport)))
-    (unwind-protect
-         (when (and open-p session-identifier)
-           (handler-case
-               (mcp-http--call-with-exchange-scope
-                transport
-                (lambda ()
-                  (dexador:request
-                   (mcp-http-transport-url transport)
-                   :method        :delete
-                   :headers
-                   (mcp-http--request-headers
-                    transport :method ':delete)
-                   :connect-timeout
-                   (mcp-http-transport-connect-timeout transport)
-                   :read-timeout
-                   (mcp-http-transport-connect-timeout transport)
-                   :max-redirects 0
-                   :force-string  t
-                   :keep-alive    nil)))
-             (error ()
-               nil)))
-      (with-lock-held ((mcp-http-transport-state-lock transport))
-        (setf (mcp-http-transport-open-p transport) nil
-              (mcp-http-transport-session-identifier transport) nil
-              (mcp-http-transport-pending-session-identifier transport) nil
-              (mcp-http-transport-protocol-version transport) nil
-              (mcp-http-transport-listener-stopping-p transport) t
-              (mcp-http-transport-listener-support-state transport) ':unknown
-              (mcp-http-transport-listener-failure transport) nil))))
-  nil)
-
-(defmethod mcp-transport-detach
-    ((transport mcp-streamable-http-transport))
-  "Forget inherited HTTP session state without terminating the parent session."
-  (mcp-http--stop-idle-listener transport)
+(-> mcp-http--reset-state (mcp-streamable-http-transport) null)
+(defun mcp-http--reset-state (transport)
+  "Clear the HTTP protocol and session state of TRANSPORT."
   (with-lock-held ((mcp-http-transport-state-lock transport))
     (setf (mcp-http-transport-open-p transport) nil
           (mcp-http-transport-session-identifier transport) nil
@@ -1901,5 +2219,35 @@ protocol checks."
           (mcp-http-transport-protocol-version transport) nil
           (mcp-http-transport-listener-stopping-p transport) t
           (mcp-http-transport-listener-support-state transport) ':unknown
-          (mcp-http-transport-listener-failure transport) nil))
+          (mcp-http-transport-listener-failure transport) nil
+          (mcp-http-transport-legacy-sse-p transport) nil
+          (mcp-http-transport-legacy-post-url transport) nil)
+    (clrhash (mcp-http-transport-legacy-pending-requests transport)))
   nil)
+
+(defmethod mcp-transport-close
+    ((transport mcp-streamable-http-transport))
+  "Stop the HTTP transport and attempt to end any Streamable HTTP session."
+  (mcp-http--stop-idle-listener transport)
+  (unwind-protect
+       (when (with-lock-held ((mcp-http-transport-state-lock transport))
+               (and (mcp-http-transport-open-p transport)
+                    (not (mcp-http-transport-legacy-sse-p transport))
+                    (mcp-http-transport-session-identifier transport)))
+         (let ((timeout (mcp-http-transport-connect-timeout transport)))
+           (handler-case
+               (mcp-http--call-with-exchange-scope
+                transport
+                (lambda ()
+                  (mcp-http--close-body
+                   (mcp-http--exchange transport ':delete :deadline (mcp-http--deadline timeout)
+                                       :timeout timeout :operation "MCP HTTP DELETE"))))
+             (error () nil))))
+    (mcp-http--reset-state transport))
+  nil)
+
+(defmethod mcp-transport-detach
+    ((transport mcp-streamable-http-transport))
+  "Forget inherited HTTP session state without terminating the parent session."
+  (mcp-http--stop-idle-listener transport)
+  (mcp-http--reset-state transport))

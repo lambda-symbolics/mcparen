@@ -214,9 +214,11 @@ Return the line or NIL, followed by true when end of input was encountered."
   (or (stringp value)
       (realp value)))
 
-(-> json-rpc-message-validate (t) keyword)
-(defun json-rpc-message-validate (message)
-  "Validate MESSAGE as one MCP JSON-RPC object and return its message kind."
+(-> json-rpc-message-validate (t &key (:allow-unassigned-error-id-p boolean)) keyword)
+(defun json-rpc-message-validate (message &key allow-unassigned-error-id-p)
+  "Validate one MCP JSON-RPC message and return the message kind.
+
+ALLOW-UNASSIGNED-ERROR-ID-P permits error responses with a null or absent ID."
   (unless (hash-table-p message)
     (error 'mcp-protocol-error
            :message "The MCP peer emitted a non-object JSON-RPC message."
@@ -268,8 +270,9 @@ Return the line or NIL, followed by true when end of input was encountered."
                    ':request)
                  ':notification))
             ((or result-present-p error-present-p)
-             (unless (and identifier-present-p
-                          (json-rpc-identifier-p identifier))
+             (unless (or (and identifier-present-p
+                              (json-rpc-identifier-p identifier))
+                         (and allow-unassigned-error-id-p error-present-p (null identifier)))
                (error 'mcp-protocol-error
                       :message
                       "The MCP JSON-RPC response identifier is absent or invalid."

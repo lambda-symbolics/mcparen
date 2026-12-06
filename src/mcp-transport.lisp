@@ -15,7 +15,21 @@
      nil)))
 
 (define-condition mcp-legacy-http-probe-response (mcp-transport-error) ()
-  (:documentation "An unrecognized HTTP 400 from the modern discovery probe."))
+  (:documentation "An unrecognized HTTP rejection of the modern discovery probe."))
+
+(define-condition mcp-modern-http-rpc-error (mcp-rpc-error)
+  ((status :initarg       :status
+           :reader        mcp-modern-http-rpc-error-status
+           :type          integer
+           :documentation "The HTTP response status."))
+  (:documentation "A JSON-RPC error identified by the HTTP binding as modern."))
+
+(define-condition mcp-http-status-error (mcp-transport-error)
+  ((status :initarg       :status
+           :reader        mcp-http-status-error-status
+           :type          integer
+           :documentation "The HTTP response status."))
+  (:documentation "An HTTP error status without a recognized MCP response."))
 
 (defclass mcp-transport ()
   ()
