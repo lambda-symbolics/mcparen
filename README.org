@@ -131,6 +131,25 @@ Public operations reconnect a deliberately closed client when it is used
 again. =mcp-client-close= terminates owned resources. =mcp-client-detach=
 closes inherited descriptors without signaling a parent-owned server.
 
+To bind a tool call to managed discovery, pass the value of
+=mcp-discovery-snapshot-generation= as =:expected-generation= to
+=mcp-client-call-tool=. Use the client of the runtime that produced the
+snapshot. The snapshot reports the counter from
+=mcp-client-connection-generation=. A guarded call does not initialize a
+connection or replay the call after expiry. This option is supported on the
+built-in HTTP and standard I/O transports.
+
+=mcp-stale-tool-discovery= reports the expected generation, the observed client
+generation, and a reason. The reason is =:unknown-generation= for an explicit
+=NIL= or a nonpositive generation, =:generation-mismatch= for a different
+client generation, =:binding-unavailable= for an unavailable binding at
+admission, or =:binding-changed= for a change before dispatch. Those reasons
+mean that no tool call was sent. The reason is =:session-expired= if the server
+reported expiry after a request attempt. The outcome of that attempt is
+unknown, and the request was not replayed. The condition contains no session
+IDs or endpoints. Discover the tool again before calling it on the new
+connection.
+
 On supported POSIX systems, a standard I/O server must enter a process group led
 by its direct child process. Shutdown closes stdin, then uses bounded TERM and
 KILL phases.

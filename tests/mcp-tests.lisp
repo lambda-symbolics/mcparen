@@ -3249,9 +3249,10 @@
 
 (define-test http-reinitializes-on-expired-session
   (let ((initialize-count 0)
+        (tool-sessions    nil)
         (expired-p        nil))
     (labels ((handler (server request)
-               "Expire the first stateful HTTP session once."
+               "Expire the initial resource session and the first tool call session."
                (declare (ignore server))
                (cond
                  ((string= (test-http-request-method request) "DELETE")
@@ -3273,9 +3274,13 @@
                                "application/json")
                          (cons
                           "Mcp-Session-Id"
-                          (if (= initialize-count 1)
-                              "session-old"
-                              "session-new")))
+                          (case initialize-count
+                            (1
+                             "session-old")
+                            (2
+                             "session-new")
+                            (otherwise
+                             "session-recovered"))))
                         (test-json-response-body
                          message (test-initialize-result))))
                       ((string=
@@ -3315,10 +3320,21 @@
                                     "fixture:///after-reconnect"
                                     "name"
                                     "after-reconnect")))))))))
-                      (t
-                       (error
-                        "Unexpected reinitialize HTTP method ~S."
-                        method))))))))
+                     ((string= method "tools/list")
+                      (values 200 '(("Content-Type" . "application/json"))
+                              (test-json-response-body
+                               message (json-object "tools" (vector (mcp-tool-raw (test-tool "probe")))))))
+                     ((string= method "tools/call")
+                      (let ((session (test-http--header request "mcp-session-id")))
+                        (push session tool-sessions)
+                        (if (string= session "session-new")
+                            (values 404 nil "expired")
+                            (values 200 '(("Content-Type" . "application/json"))
+                                    (test-json-response-body message (json-object "content" #()))))))
+                     (t
+                      (error
+                       "Unexpected reinitialize HTTP method ~S."
+                       method))))))))
       (with-test-http-server (server #'handler)
         (let* ((transport
                  (make-mcp-streamable-http-transport
@@ -3348,7 +3364,22 @@
                     "session-new"
                     (mcp-http-transport-session-identifier
                      transport)
-                    :test #'string=)))
+                    :test #'string=))
+                 (let* ((tool      (first (mcp-client-list-tools client)))
+                        (condition (test-signals mcp-stale-tool-discovery
+                                     (mcp-client-call-tool client tool (json-object) :expected-generation 2))))
+                   (test-equal ':session-expired (mcp-stale-tool-discovery-reason condition))
+                   (test-equal 2 initialize-count)
+                   (test-equal '("session-new") tool-sessions)
+                   (mcp-client-connect client)
+                   (let ((stale (test-signals mcp-stale-tool-discovery
+                                  (mcp-client-call-tool client tool (json-object) :expected-generation 2))))
+                     (test-equal 2 (mcp-stale-tool-discovery-expected-generation stale))
+                     (test-equal 3 (mcp-stale-tool-discovery-observed-generation stale)))
+                   (test-equal '("session-new") tool-sessions)
+                   (mcp-client-call-tool client (first (mcp-client-list-tools client)) (json-object)
+                                         :expected-generation 3)
+                   (test-equal '("session-recovered" "session-new") tool-sessions)))
             (mcp-client-close client)))))))
 
 (define-test http-idle-get-delivers-notifications-and-server-requests
@@ -3628,7 +3659,10 @@
 
 (define-test http-idle-get-404-reinitializes-at-next-client-boundary
   (let ((initialize-count 0)
-        (idle-get-count   0))
+        (idle-get-count   0)
+        (tool-post-count  0)
+        (replace-binding  nil)
+        (caller           (current-thread)))
     (labels ((handler (server request)
                "Expire the first session from its owned idle GET."
                (declare (ignore server))
@@ -3672,15 +3706,26 @@
                          (cons "Content-Type" "application/json"))
                         (test-json-response-body
                          message (json-object))))
-                      (t
-                       (error
-                        "Unexpected idle expiry message ~S."
-                        message))))))))
+                     ((string= method "tools/call")
+                      (incf tool-post-count)
+                      (values 200 '(("Content-Type" . "application/json"))
+                              (test-json-response-body message (json-object "content" #()))))
+                     (t
+                      (error
+                       "Unexpected idle expiry message ~S."
+                       message))))))))
       (with-test-http-server (server #'handler)
         (let* ((transport
                  (make-mcp-streamable-http-transport
-                  (test-http-server-url server)))
-               (client (make-mcp-client transport)))
+                  (test-http-server-url server)
+                  :headers-function
+                  (lambda ()
+                    (when (and (eq (current-thread) caller) replace-binding)
+                      (let ((replace replace-binding))
+                        (setf replace-binding nil)
+                        (funcall replace)))
+                    nil)))
+               (client    (make-mcp-client transport)))
           (unwind-protect
                (progn
                  (mcp-client-connect client)
@@ -3703,7 +3748,21 @@
                  (test-equal 2 idle-get-count)
                  (test-equal
                   2
-                  (mcp-client-connection-generation client)))
+                  (mcp-client-connection-generation client))
+                 (let ((tool (test-tool "probe")))
+                   (test-equal ':unknown-generation
+                               (mcp-stale-tool-discovery-reason
+                                (test-signals mcp-stale-tool-discovery
+                                  (mcp-client-call-tool client tool (json-object) :expected-generation nil))))
+                   ;; Replace the connection during late header resolution.
+                   (setf replace-binding (lambda ()
+                                           (mcp-client-close client)
+                                           (mcp-client-connect client)))
+                   (let ((condition (test-signals mcp-stale-tool-discovery
+                                      (mcp-client-call-tool client tool (json-object) :expected-generation 2))))
+                     (test-equal ':binding-changed (mcp-stale-tool-discovery-reason condition))
+                     (test-equal 4 (mcp-stale-tool-discovery-observed-generation condition)))
+                   (test-equal 0 tool-post-count)))
             (mcp-client-close client)))))))
 
 (define-test http-close-stops-idle-listener-before-delete

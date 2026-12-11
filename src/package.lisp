@@ -116,6 +116,10 @@
            #:mcp-rpc-error-code
            #:mcp-rpc-error-data
            #:mcp-session-expired
+           #:mcp-stale-tool-discovery
+           #:mcp-stale-tool-discovery-expected-generation
+           #:mcp-stale-tool-discovery-observed-generation
+           #:mcp-stale-tool-discovery-reason
            #:mcp-task-execution-unsupported
            #:mcp-task-execution-unsupported-tool
            #:mcp-stdio-transport

@@ -276,6 +276,12 @@ method-not-found response. The function must be bounded and thread-safe."
          (and process
               (uiop:process-alive-p process)))))
 
+(defmethod mcp-transport--capture-binding ((transport mcp-stdio-transport))
+  "Capture the input stream of the current stdio process."
+  (with-lock-held ((mcp-stdio-transport-state-lock transport))
+    (when (mcp-transport-open-p transport)
+      (mcp-stdio-transport-input transport))))
+
 (-> mcp-stdio--projection-failure (mcp-stdio-transport keyword) mcp-transport-error)
 (defun mcp-stdio--projection-failure (transport kind)
   "Return a fixed diagnostic for a failed KIND ingress projection."
@@ -399,6 +405,7 @@ method-not-found response. The function must be bounded and thread-safe."
     (handler-case
         (with-lock-held ((mcp-stdio-transport-write-lock transport))
           (let ((stream (mcp-stdio-transport-input transport)))
+            (mcp-transport--check-binding message stream)
             (unless (and stream (open-stream-p stream))
               (error 'mcp-transport-error
                      :message   "The MCP stdio input stream is closed."
@@ -953,7 +960,7 @@ method-not-found response. The function must be bounded and thread-safe."
     (values t mcp-stdio-pending-request))
 (defun mcp-stdio--start-request (transport request &key deadline timeout receive watch-p)
   "Register and write REQUEST before waiting for a response."
-  (unless (mcp-transport-open-p transport)
+  (unless (or (mcp-transport--bound-request-p request) (mcp-transport-open-p transport))
     (error 'mcp-transport-error :message "The MCP stdio transport is closed."
                                :transport transport :cause nil))
   (let ((identifier (json-get request "id" :absent))
@@ -962,6 +969,11 @@ method-not-found response. The function must be bounded and thread-safe."
       (error 'mcp-protocol-error :message "An MCP request requires a JSON-RPC identifier."
                                 :method (json-get request "method") :payload request))
     (with-lock-held ((mcp-stdio-transport-state-lock transport))
+      (when (mcp-transport--bound-request-p request)
+        (mcp-transport--check-binding
+         request
+         (when (mcp-transport-open-p transport)
+           (mcp-stdio-transport-input transport))))
       (let ((requests (mcp-stdio-transport-pending-requests transport)))
         (when (gethash identifier requests)
           (error 'mcp-protocol-error

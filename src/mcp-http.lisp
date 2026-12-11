@@ -94,6 +94,11 @@ complete HTTP exchange, preserving its values and unwinding on failures.")
     :reader        mcp-http-transport-state-lock
     :type          t
     :documentation "The lock protecting session and negotiated protocol state.")
+   (open-epoch
+    :initform      0
+    :accessor      mcp-http-transport-open-epoch
+    :type          integer
+    :documentation "The local identity of an HTTP opening, independent of server-issued session IDs.")
    (session-identifier
     :initform      nil
     :accessor      mcp-http-transport-session-identifier
@@ -277,10 +282,27 @@ IDs unchanged."
   (with-lock-held ((mcp-http-transport-state-lock transport))
     (mcp-http-transport-open-p transport)))
 
+(-> mcp-http--binding-unlocked (mcp-streamable-http-transport) (or null integer))
+(defun mcp-http--binding-unlocked (transport)
+  "Return the usable open epoch of TRANSPORT under the HTTP state lock."
+  (when (and (mcp-http-transport-open-p transport)
+             (or (not (mcp-http-transport-legacy-sse-p transport))
+                 (and (mcp-http-transport-legacy-post-url transport)
+                      (not (mcp-http-transport-listener-stopping-p transport))
+                      (not (mcp-http-transport-listener-failure transport)))))
+    (mcp-http-transport-open-epoch transport)))
+
+(defmethod mcp-transport--capture-binding ((transport mcp-streamable-http-transport))
+  "Capture the open epoch of the HTTP transport."
+  (with-lock-held ((mcp-http-transport-state-lock transport))
+    (mcp-http--binding-unlocked transport)))
+
 (defmethod mcp-transport-open
     ((transport mcp-streamable-http-transport))
   "Open the logical HTTP transport without making an eager request."
   (with-lock-held ((mcp-http-transport-state-lock transport))
+    (unless (mcp-http-transport-open-p transport)
+      (incf (mcp-http-transport-open-epoch transport)))
     (setf (mcp-http-transport-open-p transport) t))
   transport)
 
@@ -453,6 +475,7 @@ IDs unchanged."
              :method  nil
              :payload nil))
     (with-lock-held ((mcp-http-transport-state-lock transport))
+      (mcp-transport--check-binding message (mcp-http--binding-unlocked transport))
       (append
        headers
        (ecase method
@@ -793,7 +816,7 @@ protocol checks."
      &key message deadline timeout operation last-event-identifier streaming-p
        (url (mcp-http-transport-url transport)) legacy-sse-p)
   "Perform one HTTP exchange and return the owned binary body, status, and headers."
-  (unless (mcp-transport-open-p transport)
+  (unless (or (mcp-transport--bound-request-p message) (mcp-transport-open-p transport))
     (error 'mcp-transport-error
            :message   "The MCP HTTP transport is closed."
            :transport transport))
@@ -1759,6 +1782,7 @@ If FAILED-START-GENERATION is given, undo the partial start of that listener."
 (defun mcp-http--legacy-post (transport message &key deadline timeout)
   "Send MESSAGE to the advertised HTTP+SSE endpoint."
   (let ((url (with-lock-held ((mcp-http-transport-state-lock transport))
+               (mcp-transport--check-binding message (mcp-http--binding-unlocked transport))
                (when (mcp-http-transport-listener-failure transport)
                  (error (mcp-http-transport-listener-failure transport)))
                (unless (mcp-http-transport-listener-stopping-p transport)

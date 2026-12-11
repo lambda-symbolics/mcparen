@@ -95,3 +95,21 @@
   ()
   (:documentation
    "A stateful Streamable HTTP session expired and must be initialized again."))
+
+(define-condition mcp-stale-tool-discovery (mcp-error)
+  ((expected-generation
+    :initarg       :expected-generation
+    :reader        mcp-stale-tool-discovery-expected-generation
+    :type          (or null integer)
+    :documentation "The client generation supplied for the discovered tool, or NIL if unknown.")
+   (observed-generation
+    :initarg       :observed-generation
+    :reader        mcp-stale-tool-discovery-observed-generation
+    :type          integer
+    :documentation "The client generation observed when the call failed.")
+   (reason
+    :initarg       :reason
+    :reader        mcp-stale-tool-discovery-reason
+    :type          keyword
+    :documentation "The local reason the tool discovery could not be used."))
+  (:documentation "A tool call requires fresh discovery on the current connection."))
