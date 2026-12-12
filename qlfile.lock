@@ -28,9 +28,9 @@
   :version "ql-2025-06-22"))
 ("argo" .
  (:class qlot/source/git:source-git
-  :initargs (:remote-url "https://github.com/lambda-symbolics/argo.git" :ref "c8034c208f43436b19af2858bfb6112ac7e66e1f")
-  :version "git-c8034c208f43436b19af2858bfb6112ac7e66e1f"))
+  :initargs (:remote-url "https://github.com/lambda-symbolics/argo.git" :ref "164e2de50deb18725e1e0c1b51447b8c43cd45f0")
+  :version "git-164e2de50deb18725e1e0c1b51447b8c43cd45f0"))
 ("ls-compat" .
  (:class qlot/source/git:source-git
-  :initargs (:remote-url "https://github.com/lambda-symbolics/ls-compat.git" :ref "d67c607188ed434aa541c7048d422954d31bebcc")
-  :version "git-d67c607188ed434aa541c7048d422954d31bebcc"))
+  :initargs (:remote-url "https://github.com/lambda-symbolics/ls-compat.git" :ref "2f4f0d33456d0de8cc9625fe41eb255fcef53386")
+  :version "git-2f4f0d33456d0de8cc9625fe41eb255fcef53386"))

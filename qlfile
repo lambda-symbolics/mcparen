@@ -4,5 +4,5 @@ ql dexador 2026-01-01
 ql quri 2026-01-01
 ql serapeum 2026-01-01
 ql yason 2026-01-01
-git argo https://github.com/lambda-symbolics/argo.git :ref c8034c208f43436b19af2858bfb6112ac7e66e1f
-git ls-compat https://github.com/lambda-symbolics/ls-compat.git :ref d67c607188ed434aa541c7048d422954d31bebcc
+git argo https://github.com/lambda-symbolics/argo.git :ref 164e2de50deb18725e1e0c1b51447b8c43cd45f0
+git ls-compat https://github.com/lambda-symbolics/ls-compat.git :ref 2f4f0d33456d0de8cc9625fe41eb255fcef53386
