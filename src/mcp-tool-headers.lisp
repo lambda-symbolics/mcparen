@@ -38,10 +38,20 @@
                         (setf (gethash name seen) t)
                         (push (list name type (reverse path)) paths))))
                   (maphash (lambda (key value)
-                             (if (and reachable-p (equal key "properties") (hash-table-p value))
-                                 (maphash (lambda (property child)
-                                            (walk child (cons property path) t)) value)
-                                 (walk value nil nil)))
+                             (cond
+                               ;; These contain instance data, not subschemas.
+                               ((member key '("examples" "default" "const" "enum") :test #'equal)
+                                nil)
+                               ;; Map keys are names, even if they look like schema keywords.
+                               ((and (hash-table-p value)
+                                     (member key '("properties" "patternProperties" "dependentSchemas"
+                                                   "$defs" "definitions" "dependencies") :test #'equal))
+                                (let ((direct-p (and reachable-p (equal key "properties"))))
+                                  (maphash (lambda (property child)
+                                             (walk child (and direct-p (cons property path)) direct-p))
+                                           value)))
+                               (t
+                                (walk value nil nil))))
                            node))
                  ((and (vectorp node) (not (stringp node)))
                   (map nil (lambda (value) (walk value nil nil)) node)))))

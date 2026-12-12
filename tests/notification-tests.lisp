@@ -99,7 +99,8 @@
                  ((equal method "tools/list")
                   (let* ((flag    (json-object "type" "boolean" "x-mcp-header" "Active"))
                          (nested  (json-object "type" "object" "properties" (json-object "active" flag)))
-                         (valid   (json-object "type" "object" "properties" (json-object "nested" nested)))
+                         (valid   (json-object "type" "object" "properties" (json-object "nested" nested)
+                                               "examples" (vector (json-object "x-mcp-header" "example"))))
                          (invalid (json-object "type" "object" "x-mcp-header" "root")))
                     (values 200 (list (cons "Content-Type" "application/json"))
                             (test-json-response-body
@@ -162,6 +163,18 @@
       (mcp-http--tool-header-paths
        (json-object "anyOf" (vector (json-object "type" "string" "x-mcp-header" "wrong")))))))
 
+(define-test modern-http-routing-distinguishes-instance-data-from-schemas
+  (let ((literal (json-object "x-mcp-header" "literal"))
+        (header  (json-object "type" "string" "x-mcp-header" "name")))
+    (test-equal nil (mcp-http--tool-header-paths
+                     (json-object "default" literal "const" literal "enum" (vector literal))))
+    (test-equal '(("name" "string" ("default")))
+                (mcp-http--tool-header-paths (json-object "properties" (json-object "default" header))))
+    (test-signals mcp-invalid-tool-header
+      (mcp-http--tool-header-paths (json-object "items" header)))
+    (test-signals mcp-invalid-tool-header
+      (mcp-http--tool-header-paths (json-object "$defs" (json-object "examples" header))))))
+
 (define-test resource-acknowledgments-may-reorder-or-narrow-requested-uris
   (let* ((uris      #("file:///a" "file:///b" "file:///c"))
          (requested (json-object "resourceSubscriptions" uris)))
@@ -183,6 +196,7 @@
         (test-assert (null event))
         (test-equal ':failed status)
         (test-assert (typep failure 'mcp-protocol-error))))))
+
 (define-test modern-stdio-subscription-overflow-does-not-block-a-reply
   (with-mcp-client (client (make-mcp-client (make-test-stdio-transport)
                                            :protocol-mode ':auto :startup-timeout 3))
