@@ -341,47 +341,64 @@
                          (test-thread-result-value reader)))
         (mcp-client-close client)))))
 
-(define-test modern-http-legacy-fallback-reads-400-before-initialize
-  (dolist (modern-error-p '(nil t))
-    (let ((initialization-count 0))
-      (labels ((respond (server exchange)
-                 "Return recognized modern rejection or an unrecognized legacy 400."
-                 (declare (ignore server))
-                 (if (string= (test-http-request-method exchange) "GET")
-                     (values 405 nil "")
-                     (let* ((request (json-decode (test-http-request-body exchange)))
-                            (method  (json-get request "method"))
-                            (headers (list (cons "Content-Type" "application/json"))))
-                       (cond
-                         ((equal method "server/discover")
-                          (values 400 headers
-                                  (if modern-error-p
-                                      (json-encode (json-object "jsonrpc" "2.0" "id" (json-get request "id")
-                                                                "error" (json-object "code" -32022 "message" "version"
-                                                                                     "data" (json-object "supported" #("1900-01-01")))))
-                                      "")))
-                         ((equal method "initialize")
-                          (incf initialization-count)
-                          (test-assert (not (test-http--header exchange "mcp-method")))
-                          (values 200 headers (test-json-response-body
-                                               request (json-object "protocolVersion" "2025-06-18"
-                                                                    "capabilities" (json-object)
-                                                                    "serverInfo" (json-object "name" "fixture" "version" "1")))))
-                         ((equal method "notifications/initialized")
-                          (values 202 nil ""))
-                         (t
-                          (error "Unexpected method ~S" method)))))))
-        (with-test-http-server (server #'respond)
-          (let ((client (make-mcp-client (make-mcp-streamable-http-transport (test-http-server-url server))
-                                         :protocol-mode ':auto :startup-timeout 3)))
-            (unwind-protect
-                 (if modern-error-p
-                     (test-equal -32022 (mcp-rpc-error-code (test-signals mcp-rpc-error (mcp-client-connect client))))
-                     (progn
-                       (mcp-client-connect client)
-                       (test-equal "2025-06-18" (mcp-client-protocol-version client))))
-              (mcp-client-close client))))
-        (test-equal (if modern-error-p 0 1) initialization-count)))))
+(define-test modern-http-distinguishes-legacy-discovery-rejections
+  (dolist (case '((200 -32601 t :initialize)
+                  (400 nil nil :initialize)
+                  (400 nil nil :short-body)
+                  (400 -32020 nil :rpc-error)
+                  (400 -32021 t :rpc-error)
+                  (400 -32022 t :rpc-error)
+                  (404 -32601 t :rpc-error)
+                  (403 -32021 nil :rpc-error)))
+    (destructuring-bind (status code assigned-id-p outcome) case
+      (let ((initialization-count 0))
+        (labels ((respond (server exchange)
+                   "Serve the discovery rejection and any subsequent initialization."
+                   (declare (ignore server))
+                   (if (string= (test-http-request-method exchange) "GET")
+                       (values 405 nil "")
+                       (let* ((request (json-decode (test-http-request-body exchange)))
+                              (method  (json-get request "method"))
+                              (headers (list (cons "Content-Type" "application/json"))))
+                         (cond
+                           ((equal method "server/discover")
+                            (if (eq outcome ':short-body)
+                                (values status (acons "Content-Length" "1" headers)
+                                        (make-test-http-streaming-body (lambda (stream) (declare (ignore stream)) nil)))
+                                (values status headers
+                                        (if code
+                                            (json-encode
+                                             (json-object "jsonrpc" "2.0"
+                                                          "id" (and assigned-id-p (json-get request "id"))
+                                                          "error" (json-object "code" code "message" "Rejected")))
+                                            ""))))
+                           ((equal method "initialize")
+                            (incf initialization-count)
+                            (test-assert (not (test-http--header exchange "mcp-method")))
+                            (let ((result (test-initialize-result)))
+                              (setf (gethash "protocolVersion" result) "2025-06-18")
+                              (values 200 headers (test-json-response-body request result))))
+                           ((equal method "notifications/initialized")
+                            (values 202 nil ""))
+                           (t
+                            (error "Unexpected method ~S" method)))))))
+          (with-test-http-server (server #'respond)
+            (let ((client (make-mcp-client (make-mcp-streamable-http-transport (test-http-server-url server))
+                                           :protocol-mode ':auto :startup-timeout 3)))
+              (unwind-protect
+                   (ecase outcome
+                     (:initialize
+                      (mcp-client-connect client)
+                      (test-equal "2025-06-18" (mcp-client-protocol-version client)))
+                     (:short-body
+                      (test-signals mcp-protocol-error (mcp-client-connect client)))
+                     (:rpc-error
+                      (let ((condition (test-signals mcparen::mcp-modern-http-rpc-error
+                                         (mcp-client-connect client))))
+                        (test-equal code (mcp-rpc-error-code condition))
+                        (test-equal status (mcparen::mcp-modern-http-rpc-error-status condition)))))
+                (mcp-client-close client))))
+          (test-equal (if (eq outcome ':initialize) 1 0) initialization-count))))))
 
 (define-test modern-http-subscription-rejects-pre-ack-and-wrong-id-messages
   (dolist (scenario '(:pre-ack :wrong-ack :wrong-response :server-request))

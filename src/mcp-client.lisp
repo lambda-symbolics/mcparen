@@ -6,7 +6,7 @@
   "The newest legacy MCP protocol version requested at initialization.")
 
 (defparameter *mcp-supported-protocol-versions*
-  '("2026-07-28" "2025-11-25" "2025-06-18")
+  '("2026-07-28" "2025-11-25" "2025-06-18" "2025-03-26" "2024-11-05" "2024-10-07")
   "The MCP protocol versions this client implements, newest first.")
 
 (defparameter *mcp-task-protocol-versions*
@@ -257,6 +257,11 @@ interprets it for protocol revisions that define task-augmented requests.")
     :accessor      mcp-client--connection-generation
     :type          (integer 0)
     :documentation "The generation distinguishing reinitialized sessions.")
+   (dispatch-binding
+    :initform      nil
+    :accessor      mcp-client--dispatch-binding
+    :type          t
+    :documentation "The transport binding associated with the initialized generation.")
    (connected-p
     :initform      nil
     :accessor      mcp-client-connected-p
@@ -363,6 +368,10 @@ interprets it for protocol revisions that define task-augmented requests.")
                             (mcp-http-transport-pending-session-identifier
                              transport)
                             nil)
+                   (mcp-http-transport-legacy-post-url transport)
+                   (project ':legacy-post-url
+                            (mcp-http-transport-legacy-post-url transport)
+                            nil)
                    (mcp-http-transport-listener-failure transport)
                    (project ':listener-failure
                             (mcp-http-transport-listener-failure transport)
@@ -373,11 +382,11 @@ interprets it for protocol revisions that define task-augmented requests.")
 (defun mcp-client-project-retained-state (client projector)
   "Replace selected current CLIENT values with PROJECTOR's results.
 
-PROJECTOR receives a field keyword and its current value, including absent
-values. The client fields are :INSTRUCTIONS, :SERVER-CAPABILITIES and
-:SERVER-INFO. The transport fields are :STDERR-TEXT for stdio and
-:SESSION-IDENTIFIER, :PENDING-SESSION-IDENTIFIER and :LISTENER-FAILURE
-for Streamable HTTP. Return the current value to leave a field untouched.
+PROJECTOR receives a field keyword and the current value, including NIL if
+absent. The client fields are :INSTRUCTIONS, :SERVER-CAPABILITIES and
+:SERVER-INFO. The transport fields are :STDERR-TEXT for stdio, and
+:SESSION-IDENTIFIER, :PENDING-SESSION-IDENTIFIER, :LEGACY-POST-URL and
+:LISTENER-FAILURE for HTTP. Return the current value to leave a field untouched.
 
 Callbacks run under the relevant state locks. They must not reenter the
 client or transport and must return a value suitable for the field.
@@ -440,19 +449,17 @@ This does not close CLIENT or erase independent copies of these values."
     (json-get response "result")))
 
 (-> mcp-client--send-cancellation
-    (mcp-client t real)
+    (mcp-client t real &key (:binding t))
     null)
-(defun mcp-client--send-cancellation (client identifier timeout)
-  "Best-effort cancel IDENTIFIER after its request deadline."
+(defun mcp-client--send-cancellation (client identifier timeout &key binding)
+  "Best-effort cancel IDENTIFIER after the request deadline."
   (handler-case
-      (mcp-transport-notify
-       (mcp-client-transport client)
-       (mcp-client--notification
-        "notifications/cancelled"
-        (json-object
-         "requestId" identifier
-         "reason" "Client request timeout"))
-       (min timeout 2))
+      (let* ((message
+               (mcp-client--notification
+                "notifications/cancelled"
+                (json-object "requestId" identifier "reason" "Client request timeout")))
+             (*mcp-bound-request* (and binding (cons message binding))))
+        (mcp-transport-notify (mcp-client-transport client) message (min timeout 2)))
     (error ()
       nil))
   nil)
@@ -481,16 +488,14 @@ This does not close CLIENT or erase independent copies of these values."
       (setf (gethash "params" request) params))
     request))
 
-(-> mcp-client--request-with-identifier
-    (mcp-client string &key (:params t) (:timeout real) (:identifier t))
+(-> mcp-client--send-request
+    (mcp-client string hash-table &key (:timeout real) (:modern-p boolean) (:binding t))
     t)
-(defun mcp-client--request-with-identifier
-    (client method &key params timeout identifier)
-  "Send METHOD with PARAMS and preallocated IDENTIFIER."
-  (let* ((request   (mcp-client--request-object client method identifier :params params))
-         (transport (mcp-client-transport client))
-         (modern-p  (equal (mcp-client-protocol-version client)
-                           *mcp-modern-protocol-version*)))
+(defun mcp-client--send-request (client method request &key timeout modern-p binding)
+  "Send REQUEST through CLIENT and validate its response."
+  (let ((transport           (mcp-client-transport client))
+        (identifier          (json-get request "id"))
+        (*mcp-bound-request* (and binding (cons request binding))))
     (handler-case
         (let ((result (mcp-client--validate-response
                        (mcp-transport-request transport request timeout)
@@ -506,8 +511,27 @@ This does not close CLIENT or erase independent copies of these values."
       (mcp-timeout (condition)
         (when (and (mcp-client-connected-p client)
                    (not (and modern-p (typep transport 'mcp-streamable-http-transport))))
-          (mcp-client--send-cancellation client identifier timeout))
+          (mcp-client--send-cancellation client identifier timeout :binding binding))
         (error condition)))))
+
+(-> mcp-client--request-with-identifier
+    (mcp-client string &key (:params t) (:timeout real) (:identifier t))
+    t)
+(defun mcp-client--request-with-identifier (client method &key params timeout identifier)
+  "Send METHOD with PARAMS and preallocated IDENTIFIER."
+  (mcp-client--send-request
+   client method (mcp-client--request-object client method identifier :params params)
+   :timeout  timeout
+   :modern-p (equal (mcp-client-protocol-version client) *mcp-modern-protocol-version*)))
+
+(-> mcp-client--mark-connected (mcp-client) mcp-client)
+(defun mcp-client--mark-connected (client)
+  "Record the initialized connection and binding under the client lifecycle lock."
+  (setf (mcp-client--dispatch-binding client)
+        (mcp-transport--capture-binding (mcp-client-transport client))
+        (mcp-client-connected-p client) t)
+  (incf (mcp-client--connection-generation client))
+  client)
 
 (-> mcp-client--discover-unlocked (mcp-client) t)
 (defun mcp-client--discover-unlocked (client)
@@ -552,10 +576,8 @@ This does not close CLIENT or erase independent copies of these values."
          (setf (mcp-client-server-capabilities client) capabilities
                (mcp-client-server-info client)
                (and (hash-table-p meta) (json-get meta "io.modelcontextprotocol/serverInfo"))
-               (mcp-client-instructions client) (json-get result "instructions")
-               (mcp-client-connected-p client) t)
-         (incf (mcp-client--connection-generation client))
-         client)))))
+               (mcp-client-instructions client) (json-get result "instructions"))
+         (mcp-client--mark-connected client))))))
 
 (-> mcp-client--initialize-unlocked (mcp-client) mcp-client)
 (defun mcp-client--initialize-unlocked (client)
@@ -622,9 +644,7 @@ This does not close CLIENT or erase independent copies of these values."
      (mcp-client-startup-timeout client))
     (mcp-transport-session-ready
      (mcp-client-transport client))
-    (setf (mcp-client-connected-p client) t)
-    (incf (mcp-client--connection-generation client))
-    client))
+    (mcp-client--mark-connected client)))
 
 (-> mcp-client--connect-unlocked (mcp-client) mcp-client)
 (defun mcp-client--connect-unlocked (client)
@@ -637,6 +657,7 @@ This does not close CLIENT or erase independent copies of these values."
         (error ()
           nil))
       (setf (mcp-client-connected-p client) nil
+            (mcp-client--dispatch-binding client) nil
             (mcp-client-protocol-version client) nil
             (mcp-client-server-capabilities client) nil
             (mcp-client-server-info client) nil
@@ -676,6 +697,7 @@ This does not close CLIENT or erase independent copies of these values."
     (unwind-protect
          (mcp-transport-close (mcp-client-transport client))
       (setf (mcp-client-connected-p client) nil
+            (mcp-client--dispatch-binding client) nil
             (mcp-client-protocol-version client) nil
             (mcp-client-server-capabilities client) nil
             (mcp-client-server-info client) nil
@@ -690,6 +712,7 @@ This does not close CLIENT or erase independent copies of these values."
     (mcp-client--stop-subscriptions-unlocked client)
     (mcp-transport-detach (mcp-client-transport client))
     (setf (mcp-client-connected-p client) nil
+          (mcp-client--dispatch-binding client) nil
           (mcp-client-protocol-version client) nil
           (mcp-client-server-capabilities client) nil
           (mcp-client-server-info client) nil
@@ -739,10 +762,11 @@ This does not close CLIENT or erase independent copies of these values."
 
 ;;;; -- Server Features --
 
-(-> mcp-client--require-capability (mcp-client string string) hash-table)
-(defun mcp-client--require-capability (client name operation)
+(-> mcp-client--require-capability (mcp-client string string &key (:connect-p boolean)) hash-table)
+(defun mcp-client--require-capability (client name operation &key (connect-p t))
   "Return advertised capability NAME or reject unsupported OPERATION."
-  (mcp-client-connect client)
+  (when connect-p
+    (mcp-client-connect client))
   (let* ((capabilities (mcp-client-server-capabilities client))
          (capability
            (and (hash-table-p capabilities)
@@ -1142,12 +1166,62 @@ SOURCE-NAME names it in any encoding failure."
                      nil)))
           collect tool))
 
+(-> mcp-client--stale-tool-discovery ((or null integer) integer keyword) nil)
+(defun mcp-client--stale-tool-discovery (expected observed reason)
+  "Signal a tool discovery failure with local generations and no wire data."
+  (error 'mcp-stale-tool-discovery
+         :message             (if (eq reason ':session-expired)
+                                  "The MCP session expired during the call. The outcome is unknown. The call was not retried."
+                                  "Rediscover the MCP tool on the current connection before calling it.")
+         :expected-generation expected
+         :observed-generation observed
+         :reason              reason))
+
+(-> mcp-client--bound-tool-request
+    (mcp-client mcp-tool hash-table &key (:generation (or null integer)) (:timeout real)) t)
+(defun mcp-client--bound-tool-request (client tool params &key generation timeout)
+  "Send one tools/call on the connection identified by GENERATION."
+  (multiple-value-bind (request binding modern-p routing-headers)
+      (with-lock-held ((mcp-client-lock client))
+        (let* ((observed  (mcp-client--connection-generation client))
+               (transport (mcp-client-transport client))
+               (binding   (mcp-client--dispatch-binding client))
+               (reason    (cond
+                            ((or (null generation) (not (plusp generation)))
+                             ':unknown-generation)
+                            ((/= generation observed)
+                             ':generation-mismatch)
+                            ((not (and (mcp-client-connected-p client) binding
+                                       (eql binding (mcp-transport--capture-binding transport))))
+                             ':binding-unavailable))))
+          (when reason
+            (mcp-client--stale-tool-discovery generation observed reason))
+          (mcp-client--require-capability client "tools" "tools/call" :connect-p nil)
+          (values (mcp-client--request-object
+                   client "tools/call" (mcp-client--next-identifier-unlocked client) :params params)
+                  binding (equal (mcp-client-protocol-version client) *mcp-modern-protocol-version*)
+                  (when (mcp-client--modern-http-p client)
+                    (mcp-http--tool-routing-headers (mcp-tool-input-schema tool) (json-get params "arguments"))))))
+    (let ((*mcp-http-tool-routing-headers* routing-headers))
+      (handler-case
+          (mcp-client--send-request client "tools/call" request :timeout timeout
+                                                               :modern-p modern-p
+                                                               :binding  binding)
+        (mcp-request-binding-changed ()
+          (mcp-client--stale-tool-discovery generation (mcp-client-connection-generation client) ':binding-changed))
+        (mcp-session-expired ()
+          (mcp-client--stale-tool-discovery generation (mcp-client-connection-generation client) ':session-expired))))))
+
 (-> mcp-client-call-tool
-    (mcp-client mcp-tool t &key (:timeout real))
+    (mcp-client mcp-tool t &key (:timeout real) (:expected-generation (or null integer)))
     mcp-call-result)
 (defun mcp-client-call-tool
-    (client tool arguments &key (timeout (mcp-client-tool-timeout client)))
-  "Call discovered server TOOL with JSON object ARGUMENTS."
+    (client tool arguments &key (timeout (mcp-client-tool-timeout client))
+                           (expected-generation nil expected-generation-p))
+  "Call discovered server TOOL with JSON object ARGUMENTS.
+If EXPECTED-GENERATION is supplied, use that generation of CLIENT without
+reconnecting or replaying the call. Signal MCP-STALE-TOOL-DISCOVERY if the
+generation is unknown or the connection is unavailable, replaced or expired."
   (unless (typep tool 'mcp-tool)
     (error 'mcp-protocol-error
            :message "An MCP tool call requires discovered tool metadata."
@@ -1165,18 +1239,16 @@ SOURCE-NAME names it in any encoding failure."
            :message "MCP tool arguments must be a JSON object."
            :method  "tools/call"
            :payload arguments))
-  (mcp-client--require-capability client "tools" "tools/call")
-  (let* ((*mcp-http-tool-routing-headers*
-           (when (mcp-client--modern-http-p client)
-             (mcp-http--tool-routing-headers (mcp-tool-input-schema tool) arguments)))
+  (let* ((params (json-object "name" (mcp-tool-name tool) "arguments" arguments))
          (result
-          (mcp-client--request
-           client
-           "tools/call"
-           :params  (json-object
-                     "name" (mcp-tool-name tool)
-                     "arguments" arguments)
-           :timeout timeout)))
+           (if expected-generation-p
+               (mcp-client--bound-tool-request client tool params :generation expected-generation :timeout timeout)
+               (progn
+                 (mcp-client--require-capability client "tools" "tools/call")
+                 (let ((*mcp-http-tool-routing-headers*
+                         (when (mcp-client--modern-http-p client)
+                           (mcp-http--tool-routing-headers (mcp-tool-input-schema tool) arguments))))
+                   (mcp-client--request client "tools/call" :params params :timeout timeout))))))
     (unless (hash-table-p result)
       (error 'mcp-protocol-error
              :message "tools/call returned a non-object result."

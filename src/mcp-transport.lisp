@@ -15,7 +15,21 @@
      nil)))
 
 (define-condition mcp-legacy-http-probe-response (mcp-transport-error) ()
-  (:documentation "An unrecognized HTTP 400 from the modern discovery probe."))
+  (:documentation "An unrecognized HTTP rejection of the modern discovery probe."))
+
+(define-condition mcp-modern-http-rpc-error (mcp-rpc-error)
+  ((status :initarg       :status
+           :reader        mcp-modern-http-rpc-error-status
+           :type          integer
+           :documentation "The HTTP response status."))
+  (:documentation "A JSON-RPC error identified by the HTTP binding as modern."))
+
+(define-condition mcp-http-status-error (mcp-transport-error)
+  ((status :initarg       :status
+           :reader        mcp-http-status-error-status
+           :type          integer
+           :documentation "The HTTP response status."))
+  (:documentation "An HTTP error status without a recognized MCP response."))
 
 (defclass mcp-transport ()
   ()
@@ -30,6 +44,32 @@
 (defgeneric mcp-transport-request (transport request timeout)
   (:documentation
    "Send JSON-RPC REQUEST and return its matching response within TIMEOUT seconds."))
+
+(define-condition mcp-request-binding-changed (mcp-error) ()
+  (:documentation "The transport no longer has the binding captured for a request."))
+
+(defparameter *mcp-bound-request* nil
+  "The JSON-RPC request and transport binding for one generation-bound send.")
+
+(defgeneric mcp-transport--capture-binding (transport)
+  (:documentation "Return the current transport binding for a guarded send, or NIL."))
+
+(defmethod mcp-transport--capture-binding ((transport mcp-transport))
+  "Return NIL for transports without generation-bound dispatch."
+  nil)
+
+(-> mcp-transport--bound-request-p (t) boolean)
+(defun mcp-transport--bound-request-p (request)
+  "Return true if REQUEST has a captured transport binding."
+  (and *mcp-bound-request* (eq request (first *mcp-bound-request*))))
+
+(-> mcp-transport--check-binding (t t) null)
+(defun mcp-transport--check-binding (request current)
+  "Check the binding for REQUEST against the current transport route."
+  (when (and (mcp-transport--bound-request-p request)
+             (not (eql current (rest *mcp-bound-request*))))
+    (error 'mcp-request-binding-changed :message "The MCP request binding changed."))
+  nil)
 
 (defgeneric mcp-transport-notify (transport notification timeout)
   (:documentation "Send JSON-RPC NOTIFICATION within TIMEOUT seconds."))
