@@ -350,9 +350,8 @@ interprets it for protocol revisions that define task-augmented requests.")
         (typecase transport
           (mcp-stdio-transport
            (with-lock-held ((mcp-stdio-transport-state-lock transport))
-             (setf (mcp-stdio-transport-stderr-text transport)
-                   (project ':stderr-text
-                            (mcp-stdio-transport-stderr-text transport) ""))))
+             (setf (mcp-stdio--stderr-text transport)
+                   (project ':stderr-text (mcp-stdio--stderr-text transport) ""))))
           (mcp-streamable-http-transport
            (with-lock-held ((mcp-http-transport-state-lock transport))
              (setf (mcp-http-transport-session-identifier transport)

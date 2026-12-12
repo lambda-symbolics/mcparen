@@ -1406,6 +1406,19 @@
               (not (search "discard-000" stderr)))))
       (mcp-client-close client))))
 
+(define-test stdio-retains-ordered-stderr-snapshots-across-limit-changes
+  (let ((transport (make-test-stdio-transport))
+        (tail      ""))
+    (loop for (limit fragment) in '((5 "abc") (5 "dé") (5 "fg") (5 "hijk")
+                                    (5 "0123456789") (5 "!") (3 "x") (7 "yz")
+                                    (0 "ignored") (2 "ok"))
+          for previous = (mcp-stdio-transport-stderr-text transport)
+          for combined = (concatenate 'string tail fragment)
+          do (let ((*mcp-stdio-diagnostic-limit* limit))
+               (mcp-stdio--append-stderr transport fragment))
+             (test-equal tail previous)
+             (setf tail (subseq combined (max 0 (- (length combined) limit))))
+             (test-equal tail (mcp-stdio-transport-stderr-text transport)))))
 (define-test stdio-drains-a-single-unbounded-stderr-line-in-chunks
   (let* ((transport (make-test-stdio-transport))
          (client

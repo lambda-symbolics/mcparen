@@ -190,11 +190,21 @@
     :accessor      mcp-stdio-transport-reader-failure
     :type          t
     :documentation "The terminal stdout reader failure, when any.")
-   (stderr-text
+   (stderr-buffer
     :initform      ""
-    :accessor      mcp-stdio-transport-stderr-text
+    :accessor      mcp-stdio--stderr-buffer
     :type          string
-    :documentation "The bounded tail of server stderr.")
+    :documentation "Circular character storage for projected diagnostics.")
+   (stderr-count
+    :initform      0
+    :accessor      mcp-stdio--stderr-count
+    :type          integer
+    :documentation "Number of retained characters in the stderr buffer.")
+   (stderr-next
+    :initform      0
+    :accessor      mcp-stdio--stderr-next
+    :type          integer
+    :documentation "Next write position, also the oldest character when full.")
    (closing-p
     :initform      nil
     :accessor      mcp-stdio-transport-closing-p
@@ -301,6 +311,57 @@ method-not-found response. The function must be bounded and thread-safe."
     (error ()
       (values (mcp-stdio--projection-failure transport kind) nil))))
 
+(-> mcp-stdio--stderr-text (mcp-stdio-transport) string)
+(defun mcp-stdio--stderr-text (transport)
+  "Copy the retained tail in arrival order with the state lock held."
+  (let* ((buffer (mcp-stdio--stderr-buffer transport))
+         (count  (mcp-stdio--stderr-count transport))
+         (start  (if (= count (length buffer)) (mcp-stdio--stderr-next transport) 0))
+         (text   (make-string count)))
+    (replace text buffer :start2 start :end2 count)
+    (replace text buffer :start1 (- count start) :end2 start)))
+
+(-> (setf mcp-stdio--stderr-text) (string mcp-stdio-transport) string)
+(defun (setf mcp-stdio--stderr-text) (text transport)
+  "Replace the entire tail with TEXT with the state lock held."
+  (setf (mcp-stdio--stderr-buffer transport) (replace (make-string (length text)) text)
+        (mcp-stdio--stderr-count transport) (length text)
+        (mcp-stdio--stderr-next transport) 0)
+  text)
+
+(defmethod mcp-stdio-transport-stderr-text ((transport mcp-stdio-transport))
+  "Return a snapshot of the bounded tail of server stderr."
+  (with-lock-held ((mcp-stdio-transport-state-lock transport))
+    (mcp-stdio--stderr-text transport)))
+
+(defmethod (setf mcp-stdio-transport-stderr-text) (text (transport mcp-stdio-transport))
+  "Replace TRANSPORT's retained stderr with TEXT."
+  (with-lock-held ((mcp-stdio-transport-state-lock transport))
+    (setf (mcp-stdio--stderr-text transport) text)))
+
+(-> mcp-stdio--retain-stderr (mcp-stdio-transport string) null)
+(defun mcp-stdio--retain-stderr (transport text)
+  "Write projected TEXT to the diagnostic ring with the state lock held."
+  (let ((limit *mcp-stdio-diagnostic-limit*))
+    (unless (= limit (length (mcp-stdio--stderr-buffer transport)))
+      (let* ((old  (mcp-stdio--stderr-text transport))
+             (keep (min limit (length old))))
+        (setf (mcp-stdio--stderr-buffer transport)
+              (replace (make-string limit) old :start2 (- (length old) keep))
+              (mcp-stdio--stderr-count transport) keep
+              (mcp-stdio--stderr-next transport) (if (= keep limit) 0 keep))))
+    (when (plusp limit)
+      (let* ((buffer (mcp-stdio--stderr-buffer transport))
+             (next   (mcp-stdio--stderr-next transport))
+             (size   (min limit (length text)))
+             (start  (- (length text) size))
+             (split  (+ start (min size (- limit next)))))
+        (replace buffer text :start1 next :start2 start :end2 split)
+        (when (< split (length text))
+          (replace buffer text :start2 split))
+        (setf (mcp-stdio--stderr-next transport) (mod (+ next size) limit)
+              (mcp-stdio--stderr-count transport) (min limit (+ (mcp-stdio--stderr-count transport) size))))))
+  nil)
 (-> mcp-stdio--append-stderr (mcp-stdio-transport string) null)
 (defun mcp-stdio--append-stderr (transport fragment)
   "Append FRAGMENT to TRANSPORT's bounded stderr tail."
@@ -313,18 +374,7 @@ method-not-found response. The function must be bounded and thread-safe."
        nil)
       ((stringp projected)
        (with-lock-held ((mcp-stdio-transport-state-lock transport))
-         (let* ((combined
-                  (concatenate
-                   'string
-                   (mcp-stdio-transport-stderr-text transport)
-                   projected))
-                (start
-                  (max
-                   0
-                   (- (length combined)
-                      *mcp-stdio-diagnostic-limit*))))
-           (setf (mcp-stdio-transport-stderr-text transport)
-                 (subseq combined start)))))
+         (mcp-stdio--retain-stderr transport projected)))
       (t
        (mcp-stdio--record-reader-failure
         transport
@@ -852,7 +902,7 @@ method-not-found response. The function must be bounded and thread-safe."
                    (mcp-stdio--await-process-group
                     transport process identifier)))
                (setf (mcp-stdio-transport-reader-failure transport) nil
-                     (mcp-stdio-transport-stderr-text transport) ""
+                     (mcp-stdio--stderr-text transport) ""
                      (mcp-stdio-transport-closing-p transport) nil
                      (mcp-stdio-transport-callback-stopping-p transport) nil
                      (mcp-stdio-transport-callback-queue transport) nil
@@ -910,7 +960,7 @@ method-not-found response. The function must be bounded and thread-safe."
                :transport transport :cause nil))
       (when (mcp-stdio-transport-reader-failure transport)
         (let ((failure (mcp-stdio-transport-reader-failure transport))
-              (stderr  (mcp-stdio-transport-stderr-text transport)))
+              (stderr  (mcp-stdio--stderr-text transport)))
           (if (or (typep failure 'mcp-protocol-error)
                   (typep failure 'mcp-timeout))
               (error failure)
@@ -1195,7 +1245,7 @@ method-not-found response. The function must be bounded and thread-safe."
               (mcp-stdio-transport-callback-queue transport) nil
               (mcp-stdio-transport-callback-stopping-p transport) t
               (mcp-stdio-transport-reader-failure transport) closure
-              (mcp-stdio-transport-stderr-text transport) ""
+              (mcp-stdio--stderr-text transport) ""
               (mcp-stdio-transport-open-p transport) nil
               (mcp-stdio-transport-closing-p transport) nil))
       (maphash
@@ -1248,7 +1298,7 @@ method-not-found response. The function must be bounded and thread-safe."
            :message   "The inherited MCP stdio transport detached."
            :transport transport
            :cause     nil)
-          (mcp-stdio-transport-stderr-text transport) ""
+          (mcp-stdio--stderr-text transport) ""
           (mcp-stdio-transport-open-p transport) nil
           (mcp-stdio-transport-closing-p transport) nil)
     (maphash
