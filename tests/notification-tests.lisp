@@ -162,6 +162,27 @@
       (mcp-http--tool-header-paths
        (json-object "anyOf" (vector (json-object "type" "string" "x-mcp-header" "wrong")))))))
 
+(define-test resource-acknowledgments-may-reorder-or-narrow-requested-uris
+  (let* ((uris      #("file:///a" "file:///b" "file:///c"))
+         (requested (json-object "resourceSubscriptions" uris)))
+    (flet ((acknowledge (accepted)
+             (let ((subscription (make-instance 'mcp-subscription :identifier 1 :requested requested)))
+               (mcp-subscription--receive
+                subscription
+                (mcp-client--notification
+                 "notifications/subscriptions/acknowledged"
+                 (json-object "_meta" (test-subscription-meta 1)
+                              "notifications" (json-object "resourceSubscriptions" accepted))))
+               subscription)))
+      (dolist (accepted (list uris (reverse uris) #("file:///b") #()))
+        (let ((filter (mcp-subscription-acknowledged-filter (acknowledge accepted))))
+          (test-equal (coerce accepted 'list)
+                      (coerce (json-get filter "resourceSubscriptions") 'list))))
+      (multiple-value-bind (event status failure)
+          (mcp-subscription-next (acknowledge #("file:///a" "file:///B")) :timeout 0)
+        (test-assert (null event))
+        (test-equal ':failed status)
+        (test-assert (typep failure 'mcp-protocol-error))))))
 (define-test modern-stdio-subscription-overflow-does-not-block-a-reply
   (with-mcp-client (client (make-mcp-client (make-test-stdio-transport)
                                            :protocol-mode ':auto :startup-timeout 3))
