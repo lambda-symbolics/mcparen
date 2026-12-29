@@ -2368,7 +2368,7 @@
           (test-assert saw-delete-p))))))
 
 (define-test http-uses-negotiated-protocol-in-subsequent-headers
-  (dolist (version '("2025-06-18" "2025-03-26"))
+  (dolist (version '("2025-06-18" "2025-03-26" "2024-11-05"))
     (let ((expected-header (and (equal version "2025-06-18") version)))
       (labels ((check-version (request)
                  "Check the negotiated protocol header on REQUEST."

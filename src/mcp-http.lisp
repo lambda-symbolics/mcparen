@@ -310,9 +310,11 @@ IDs unchanged."
     ((transport mcp-streamable-http-transport) version)
   "Record VERSION if it is compatible with the selected HTTP binding."
   (with-lock-held ((mcp-http-transport-state-lock transport))
+    ;; Some servers negotiate 2024-11-05 over a working Streamable HTTP endpoint.
     (when (and version
-               (not (eq (not (null (member version '("2024-11-05" "2024-10-07") :test #'equal)))
-                        (mcp-http-transport-legacy-sse-p transport))))
+               (if (mcp-http-transport-legacy-sse-p transport)
+                   (not (member version '("2024-11-05" "2024-10-07") :test #'equal))
+                   (equal version "2024-10-07")))
       (error 'mcp-protocol-error
              :message (format nil "MCP protocol ~S does not match the selected HTTP binding." version)
              :method  "initialize"))
