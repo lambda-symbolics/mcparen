@@ -439,7 +439,7 @@
   (dolist (action '(:cancel :drop))
     (let ((state-lock       (make-lock "idle SSE fixture"))
           (scope            (make-instance 'test-http-exchange-scope))
-          (read-line        (symbol-function 'mcp-http--read-utf8-line))
+          (read-line        (symbol-function 'mcp-http--read-sse-line))
           (read-count       0)
           (idle-reader      nil)
           (release-server-p nil))
@@ -447,13 +447,13 @@
                  "Whether the fixture may close its side of the subscription."
                  (with-lock-held (state-lock) release-server-p))
 
-               (observed-read (stream limit source)
+               (observed-read (stream limit previous-ending)
                  "Signal entry into the real socket read following the acknowledgment."
                  (when *mcp-http-listener-stop-tag*
                    (with-lock-held (state-lock)
                      (when (= (incf read-count) 3)
                        (setf idle-reader (current-thread)))))
-                 (funcall read-line stream limit source))
+                 (funcall read-line stream limit previous-ending))
 
                (respond (server exchange)
                  "Flush an acknowledgment and leave the subscription stream idle."
@@ -490,7 +490,7 @@
                       (error "Unexpected method ~S" method))))))
         (unwind-protect
              (progn
-               (setf (symbol-function 'mcp-http--read-utf8-line) #'observed-read)
+               (setf (symbol-function 'mcp-http--read-sse-line) #'observed-read)
                (with-test-http-server (server #'respond)
                  (unwind-protect
                       (with-mcp-client (client (make-mcp-client
@@ -523,4 +523,4 @@
                             (test-assert (not (released-p))))
                           (test-assert (hash-table-p (mcp-client--request client "ping" :timeout 1)))))
                    (with-lock-held (state-lock) (setf release-server-p t)))))
-          (setf (symbol-function 'mcp-http--read-utf8-line) read-line))))))
+          (setf (symbol-function 'mcp-http--read-sse-line) read-line))))))

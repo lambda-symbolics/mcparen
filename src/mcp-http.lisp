@@ -573,27 +573,44 @@ IDs unchanged."
        :cause     nil))
     remaining))
 
-(-> mcp-http--read-utf8-line (stream integer string) (values t boolean))
-(defun mcp-http--read-utf8-line (stream limit source)
-  "Read one bounded UTF-8 line without waiting for a full decoder buffer."
-  (if (subtypep (stream-element-type stream) 'character)
-      (stream-read-bounded-line stream limit source)
-      (let* ((octet-limit (* 4 limit))
-             (octets      (make-array (min octet-limit 256)
-                                 :element-type '(unsigned-byte 8)
-                                 :adjustable   t
-                                 :fill-pointer 0)))
-        (loop for octet = (read-byte stream nil nil)
-              until (or (null octet) (= octet 10))
-              do (when (>= (length octets) octet-limit)
-                   (mcp-message-too-large-error source limit))
-                 (vector-push-extend octet octets)
-              finally
-                 (let ((line (when (or octet (plusp (length octets)))
-                               (babel:octets-to-string octets :encoding ':utf-8))))
-                   (when (and line (> (length line) limit))
-                     (mcp-message-too-large-error source limit))
-                   (return (values line (null octet))))))))
+(-> mcp-http--read-sse-line (stream integer (or null character))
+    (values (or null string) (or null character)))
+(defun mcp-http--read-sse-line (stream limit previous-ending)
+  "Return a complete SSE line and the terminator, or two NIL values at EOF.
+If PREVIOUS-ENDING was CR, skip an initial LF on this read."
+  (let* ((characters-p (subtypep (stream-element-type stream) 'character))
+         ;; The initial byte order mark takes one character or three UTF-8 bytes.
+         (capacity     (+ (if characters-p limit (* 4 limit))
+                          (if previous-ending 0 (if characters-p 1 3))))
+         (buffer       (make-array (min capacity 256)
+                                   :element-type (if characters-p 'character '(unsigned-byte 8))
+                                   :adjustable   t
+                                   :fill-pointer 0)))
+    (loop for unit = (if characters-p (read-char stream nil nil) (read-byte stream nil nil))
+          for code = (if (characterp unit) (char-code unit) unit)
+          for first-p = t then nil
+          do (cond
+               ((and first-p (eql previous-ending #\Return) (eql code 10))
+                nil)
+               ((or (null unit) (= code 13) (= code 10))
+                (let ((line (if characters-p
+                                buffer
+                                ;; At EOF, only count characters for the line limit.
+                                ;; The final UTF-8 character may be incomplete.
+                                (babel:octets-to-string buffer :encoding ':utf-8
+                                                               :errorp   (not (null unit))))))
+                  (when (and (null previous-ending) (plusp (length line))
+                             (char= (char line 0) (code-char #xfeff)))
+                    (setf line (subseq line 1)))
+                  (when (> (length line) limit)
+                    (mcp-message-too-large-error "MCP SSE line" limit))
+                  (if unit
+                      (return (values line (code-char code)))
+                      (return (values nil nil)))))
+               ((>= (length buffer) capacity)
+                (mcp-message-too-large-error "MCP SSE line" limit))
+               (t
+                (vector-push-extend unit buffer))))))
 
 (-> mcp-http--body-length (t) (or null (integer 0)))
 (defun mcp-http--body-length (headers)
@@ -1059,7 +1076,7 @@ protocol checks."
   "Return true when VALUE is a bounded decimal SSE retry interval."
   (and (plusp (length value))
        (<= (length value) *mcp-http-sse-retry-maximum-digits*)
-       (every #'digit-char-p value)
+       (every (lambda (character) (char<= #\0 character #\9)) value)
        (<= (parse-integer value)
            *mcp-http-sse-retry-maximum-milliseconds*)))
 
@@ -1070,15 +1087,19 @@ protocol checks."
           (:last-event-identifier t)
           (:retry-milliseconds integer)
           (:reject-responses-p boolean) (:receive (or null function)) (:watch-p boolean)
+          (:previous-ending (or null character))
           (:on-event (or null function)))
     (values t boolean t integer boolean))
 (defun mcp-http--read-sse-fragment
     (transport stream expected-identifier
      &key deadline timeout last-event-identifier retry-milliseconds
-         reject-responses-p receive watch-p on-event)
-  "Read one SSE fragment and return response state needed for resumption."
+         reject-responses-p receive watch-p previous-ending on-event)
+  "Read one SSE fragment and return the response and resumption state.
+Pass the event type, text and line ending to ON-EVENT. If the next read
+continues on STREAM, pass that ending as PREVIOUS-ENDING."
   (let ((data-lines        nil)
         (event-type        "message")
+        (pending-id        last-event-identifier)
         (data-characters   0)
         (matching-response nil)
         (matching-p        nil)
@@ -1091,7 +1112,8 @@ protocol checks."
                       event-type "message"))
 
              (finish-event ()
-               "Dispatch the accumulated SSE event data."
+               "Commit the event ID even if the block contains no data."
+               (setf last-event-identifier pending-id)
                (when data-lines
                  (let ((text (format nil "~{~A~^~%~}" (nreverse data-lines)))
                        (type event-type))
@@ -1099,7 +1121,7 @@ protocol checks."
                    (cond
                      (on-event
                       (setf progress-p t)
-                      (funcall on-event type text))
+                      (funcall on-event type text previous-ending))
                      ((plusp (length text))
                       (setf progress-p t)
                       (let ((message (json-decode text :limit limit :source-name "MCP SSE event data")))
@@ -1124,42 +1146,35 @@ protocol checks."
            transport deadline
            :timeout   timeout
            :operation "MCP HTTP request"))
-        (multiple-value-bind (raw-line end-of-file-p)
-            (mcp-http--read-utf8-line stream limit "MCP SSE line")
-          (when raw-line
-            (let ((line (string-right-trim '(#\Return) raw-line)))
-              (cond
-                ((zerop (length line))
-                 (finish-event))
-                ((char= (char line 0) #\:)
-                 nil)
-                (t
-                 (multiple-value-bind (field value)
-                     (mcp-http--sse-field line)
-                   (cond
-                     ((string= field "data")
-                      (let ((additional
-                              (+ (length value)
-                                 (if data-lines 1 0))))
-                        (when (> (+ data-characters additional) limit)
-                          (mcp-message-too-large-error
-                           "MCP SSE event data" limit))
-                        (incf data-characters additional)
-                        (push value data-lines)))
-                     ((and on-event (string= field "event"))
-                      (setf event-type (if (zerop (length value)) "message" value)))
-                     ((string= field "id")
-                      (unless (or watch-p (find (code-char 0) value))
-                       (setf last-event-identifier value)))
-                     ((and (string= field "retry")
-                           (mcp-http--valid-retry-value-p value))
-                      (setf retry-milliseconds
-                            (parse-integer value)))))))))
-          (when matching-p
+        (multiple-value-bind (line ending)
+            (mcp-http--read-sse-line stream limit previous-ending)
+          (unless line
             (return))
-          (when end-of-file-p
-            (unless on-event
-              (finish-event))
+          (setf previous-ending ending)
+          (cond
+            ((zerop (length line))
+             (finish-event))
+            ((char= (char line 0) #\:)
+             nil)
+            (t
+             (multiple-value-bind (field value)
+                 (mcp-http--sse-field line)
+               (cond
+                 ((string= field "data")
+                  (let ((additional (+ (length value) (if data-lines 1 0))))
+                    (when (> (+ data-characters additional) limit)
+                      (mcp-message-too-large-error "MCP SSE event data" limit))
+                    (incf data-characters additional)
+                    (push value data-lines)))
+                 ((and on-event (string= field "event"))
+                  (setf event-type (if (zerop (length value)) "message" value)))
+                 ((string= field "id")
+                  (unless (or watch-p (find (code-char 0) value))
+                    (setf pending-id (and (plusp (length value)) value))))
+                 ((and (string= field "retry")
+                       (mcp-http--valid-retry-value-p value))
+                  (setf retry-milliseconds (parse-integer value)))))))
+          (when matching-p
             (return)))))
     (values matching-response
             matching-p
@@ -1836,20 +1851,21 @@ If FAILED-START-GENERATION is given, undo the partial start of that listener."
         (return))))
   nil)
 
-(-> mcp-http--legacy-read-endpoint (mcp-streamable-http-transport stream) string)
+(-> mcp-http--legacy-read-endpoint (mcp-streamable-http-transport stream)
+    (values string character))
 (defun mcp-http--legacy-read-endpoint (transport body)
-  "Return the validated POST URL from the first HTTP+SSE event."
+  "Return the validated POST URL and the line ending of the first HTTP+SSE event."
   (mcp-http--read-sse-fragment
    transport body nil :retry-milliseconds 0
    :on-event
-   (lambda (type data)
+   (lambda (type data ending)
      (when (string= type "endpoint")
        (let* ((url       (mcp-http--legacy-url transport data))
               (projected (funcall (mcp-http-transport-legacy-ingress-projector transport) ':endpoint url)))
          (unless (equal url projected)
            (error 'mcp-protocol-error :message "The MCP HTTP+SSE POST URL was rejected."
                                       :method  "initialize"))
-         (return-from mcp-http--legacy-read-endpoint url)))
+         (return-from mcp-http--legacy-read-endpoint (values url ending))))
      (error 'mcp-protocol-error
             :message "Expected an MCP HTTP+SSE endpoint event first."
             :method  "initialize")))
@@ -1911,37 +1927,38 @@ If FAILED-START-GENERATION is given, undo the partial start of that listener."
          (let ((body nil))
            (unwind-protect
                 (handler-case
-                    (progn
-                      (let ((endpoint
-                              (mcp-http--call-with-timeout
-                               transport
-                               (mcp-http--require-time-remaining transport deadline :timeout timeout
-                                                                :operation                   "MCP HTTP+SSE GET")
-                               (lambda ()
-                                 (multiple-value-bind (stream status headers)
-                                     (mcp-http--exchange transport ':get :deadline deadline :timeout timeout
-                                                         :operation "MCP HTTP+SSE GET" :streaming-p t :legacy-sse-p t)
-                                   (setf body stream)
-                                   (unless (= status 200)
-                                     (error 'mcp-protocol-error :message "Expected HTTP 200 for the MCP HTTP+SSE GET."
-                                                                :method  "initialize"))
-                                   (mcp-http--require-sse-body body headers "initialize")
-                                   (unless (mcp-http--listener-publish-body transport generation body)
-                                     (return-from mcp-http--legacy-listener nil))
-                                   (mcp-http--legacy-read-endpoint transport body)))
-                               :operation "MCP HTTP+SSE GET")))
-                        (with-lock-held ((mcp-http-transport-state-lock transport))
-                          (unless (mcp-http--listener-active-p-unlocked transport generation)
-                            (return-from mcp-http--legacy-listener nil))
-                          (setf (mcp-http-transport-legacy-post-url transport) endpoint)
-                          (condition-notify (mcp-http-transport-listener-condition-variable transport))))
+                    (multiple-value-bind (endpoint ending)
+                        (mcp-http--call-with-timeout
+                         transport
+                         (mcp-http--require-time-remaining transport deadline :timeout timeout
+                                                          :operation                   "MCP HTTP+SSE GET")
+                         (lambda ()
+                           (multiple-value-bind (stream status headers)
+                               (mcp-http--exchange transport ':get :deadline deadline :timeout timeout
+                                                   :operation "MCP HTTP+SSE GET" :streaming-p t :legacy-sse-p t)
+                             (setf body stream)
+                             (unless (= status 200)
+                               (error 'mcp-protocol-error :message "Expected HTTP 200 for the MCP HTTP+SSE GET."
+                                                          :method  "initialize"))
+                             (mcp-http--require-sse-body body headers "initialize")
+                             (unless (mcp-http--listener-publish-body transport generation body)
+                               (return-from mcp-http--legacy-listener nil))
+                             (mcp-http--legacy-read-endpoint transport body)))
+                         :operation "MCP HTTP+SSE GET")
+                      (with-lock-held ((mcp-http-transport-state-lock transport))
+                        (unless (mcp-http--listener-active-p-unlocked transport generation)
+                          (return-from mcp-http--legacy-listener nil))
+                        (setf (mcp-http-transport-legacy-post-url transport) endpoint)
+                        (condition-notify (mcp-http-transport-listener-condition-variable transport)))
                       (mcp-http--read-sse-fragment
-                       transport body nil :retry-milliseconds 0
-                       :on-event                              (lambda (type data)
-                                                                (when (mcp-http--listener-stop-requested-p transport generation)
-                                                                  (return-from mcp-http--legacy-listener nil))
-                                                                (when (string= type "message")
-                                                                  (mcp-http--legacy-dispatch transport data generation))))
+                       transport body nil :retry-milliseconds 0 :previous-ending ending
+                       :on-event
+                       (lambda (type data terminator)
+                         (declare (ignore terminator))
+                         (when (mcp-http--listener-stop-requested-p transport generation)
+                           (return-from mcp-http--legacy-listener nil))
+                         (when (string= type "message")
+                           (mcp-http--legacy-dispatch transport data generation))))
                       (error 'mcp-transport-error :message "The MCP HTTP+SSE stream ended." :transport transport))
                   (error (condition)
                     (unless (mcp-http--listener-stop-requested-p transport generation)

@@ -2455,7 +2455,9 @@
                (write-events (stream)
                  "Send the endpoint and any responses queued for STREAM."
                  (let ((endpoint (if version target "http://user@127.0.0.1/messages")))
-                   (format stream "event: endpoint~%data: ~A~%~%" endpoint)
+                   ;; The second byte order mark is part of an unknown field name.
+                   (format stream "~Cevent: endpoint~%data: ~A~%~%~Cdata: ignored~%~%"
+                           (code-char #xfeff) endpoint (code-char #xfeff))
                    (finish-output stream))
                  (loop
                    (sb-thread:wait-on-semaphore response-ready)
@@ -2911,6 +2913,51 @@
                   (integerp cancelled-identifier)))
             (mcp-client-close client)))))))
 
+(define-test http-sse-commits-events-at-blank-lines
+  (let ((transport (make-mcp-streamable-http-transport "http://127.0.0.1/mcp"))
+        (reply     (test-json-response-body (test-http-ping-request 1) (json-object))))
+    (dolist (ending (list (string #\Newline) (format nil "~C~%" #\Return) (string #\Return)))
+      (let ((body (format nil "id: kept~A~Aid: pending~Adata: ~A" ending ending ending reply)))
+        (dolist (suffix (list "" ending (concatenate 'string ending ending)))
+          (with-input-from-string (stream (concatenate 'string body suffix))
+            (multiple-value-bind (response matched-p identifier retry progress-p)
+                (mcp-http--read-sse-fragment transport stream 1 :retry-milliseconds 0)
+              (declare (ignore retry))
+              (let ((complete-p (> (length suffix) (length ending))))
+                (test-equal complete-p matched-p)
+                (test-equal complete-p progress-p)
+                (test-equal (if complete-p "pending" "kept") identifier)
+                (test-equal (and complete-p 1) (and response (json-get response "id")))))))))))
+
+(define-test http-sse-resumes-from-the-last-complete-block
+  (let ((transport (make-mcp-streamable-http-transport "http://127.0.0.1/mcp"
+                                                      :maximum-message-characters 9)))
+    (dolist (case (list (list (format nil "~Cid: first~%~%" (code-char #xfeff)) "first" 0)
+                        (list (format nil "id: bad~C~%~%" (code-char 0)) "old" 0)
+                        (list (format nil "id~%~%") nil 0)
+                        (list (format nil "id:~%retry: 12~%") "old" 12)
+                        (list (format nil "retry: ~C~%" (code-char #x661)) "old" 0)
+                        (list "retry: 12" "old" 0)))
+      (destructuring-bind (body identifier retry) case
+        (with-input-from-string (stream body)
+          (test-equal (list nil nil identifier retry nil)
+                      (multiple-value-list
+                       (mcp-http--read-sse-fragment transport stream 1
+                                                    :last-event-identifier "old"
+                                                    :retry-milliseconds    0))))))))
+
+(define-test http-sse-discards-a-truncated-utf-8-character
+  (let ((transport (make-mcp-streamable-http-transport "http://127.0.0.1/mcp"))
+        (body      (babel:string-to-octets (format nil "id: kept~%~%id: pending~%data: ~C" (code-char #x1f642))
+                                           :encoding ':utf-8)))
+    (loop for missing from 1 to 3
+          do (uiop:with-temporary-file (:stream stream :element-type '(unsigned-byte 8))
+               (write-sequence body stream :end (- (length body) missing))
+               (file-position stream 0)
+               (test-equal '(nil nil "kept" 0 nil)
+                           (multiple-value-list
+                            (mcp-http--read-sse-fragment transport stream 1 :retry-milliseconds 0)))))))
+
 (define-test http-resumes-sse-with-event-identifier-and-retry
   (let ((saw-resume-p nil)
         (saw-delete-p nil)
@@ -2980,8 +3027,9 @@
                         200
                         (list
                          (cons "Content-Type" "text/event-stream"))
-                        (test-sse-resume-body
-                         "resume-one" 20)))
+                        (format nil "~Aid: pending~%data: ~A~%"
+                                (test-sse-resume-body "resume-one" 20)
+                                (test-json-response-body message (json-object)))))
                       (t
                        (error "Unexpected resume method ~S."
                               method))))))))
